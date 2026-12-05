@@ -9,7 +9,18 @@ namespace apexnet {
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::size_t max_players = 32;
 constexpr std::uint8_t version = 1;
-enum class Kind : std::uint8_t { input = 1, snapshot = 2 };
+enum class Kind : std::uint8_t { input = 1, snapshot = 2, reliable = 3, ack = 4 };
+enum class Action : std::uint8_t { reset_spawn = 1 };
+
+struct Ack {
+    std::uint32_t player;
+    std::uint32_t sequence;
+};
+
+struct Reliable {
+    Ack id;
+    Action action;
+};
 
 struct Input {
     std::uint32_t sequence;
@@ -66,6 +77,34 @@ inline std::optional<Input> decode_input(const Bytes& bytes) {
     if (bytes.size() != 9 || !has_header(bytes, Kind::input) || bytes[8] > 15)
         return std::nullopt;
     return Input{read(bytes, 4, 4), bytes[8]};
+}
+
+inline Bytes encode(Ack ack) {
+    auto bytes = header(Kind::ack);
+    append(bytes, ack.player, 4);
+    append(bytes, ack.sequence, 4);
+    return bytes;
+}
+
+inline Bytes encode(Reliable message) {
+    auto bytes = header(Kind::reliable);
+    append(bytes, message.id.player, 4);
+    append(bytes, message.id.sequence, 4);
+    bytes.push_back(static_cast<std::uint8_t>(message.action));
+    return bytes;
+}
+
+inline std::optional<Ack> decode_ack(const Bytes& bytes) {
+    if (bytes.size() != 12 || !has_header(bytes, Kind::ack))
+        return std::nullopt;
+    return Ack{read(bytes, 4, 4), read(bytes, 8, 4)};
+}
+
+inline std::optional<Reliable> decode_reliable(const Bytes& bytes) {
+    if (bytes.size() != 13 || !has_header(bytes, Kind::reliable) ||
+        bytes[12] != static_cast<std::uint8_t>(Action::reset_spawn))
+        return std::nullopt;
+    return Reliable{{read(bytes, 4, 4), read(bytes, 8, 4)}, Action::reset_spawn};
 }
 
 inline Bytes encode(const Snapshot& snapshot) {

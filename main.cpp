@@ -20,6 +20,7 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 constexpr auto tick_interval = 50ms;
 constexpr auto idle_timeout = 5s;
+constexpr auto retry_interval = 200ms;
 
 struct Winsock {
     Winsock() {
@@ -103,6 +104,20 @@ struct Peer {
     apexnet::Player player;
     apexnet::Input input;
     Clock::time_point last_input;
+    std::optional<std::uint32_t> last_reliable{};
+
+    void accept(const UdpSocket& socket, apexnet::Reliable message) {
+        if (message.id.player != player.id)
+            return;
+        if (message.id.sequence == last_reliable.value_or(0) + 1) {
+            player.x = 400;
+            player.y = 300;
+            last_reliable = message.id.sequence;
+        } else if (last_reliable != message.id.sequence) {
+            return;
+        }
+        socket.send(apexnet::encode(message.id), address);
+    }
 };
 
 void run_server(const char* ip, std::uint16_t port) {
@@ -128,12 +143,17 @@ void run_server(const char* ip, std::uint16_t port) {
             const auto bytes = socket.receive(source);
             if (!bytes)
                 break;
-            const auto input = apexnet::decode_input(*bytes);
-            if (!input)
-                continue;
             auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer& existing) {
                 return same_endpoint(existing.address, source);
             });
+            if (const auto message = apexnet::decode_reliable(*bytes)) {
+                if (peer != peers.end())
+                    peer->accept(socket, *message);
+                continue;
+            }
+            const auto input = apexnet::decode_input(*bytes);
+            if (!input)
+                continue;
             if (peer == peers.end()) {
                 if (peers.size() < apexnet::max_players) {
                     peers.push_back({source, {next_id++, 400, 300}, *input, now});
@@ -175,11 +195,17 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
         socket_error("bind");
 
     if (duration == 0)
-        std::cout << "WASD sets direction, Space stops, Q quits." << std::endl;
+        std::cout << "WASD sets direction, Space stops, R resets to spawn, Q quits." << std::endl;
     auto last_snapshot = Clock::now();
     auto next_print = last_snapshot;
     const auto deadline = last_snapshot + std::chrono::seconds(duration);
     std::optional<std::uint32_t> previous_tick;
+    std::optional<std::uint32_t> player_id;
+    std::uint32_t reliable_sequence = 1;
+    unsigned queued_resets = 0;
+    auto next_retry = last_snapshot;
+    auto first_attempt = last_snapshot;
+    bool awaiting_ack = false;
     std::uint32_t sequence = 0;
     while (duration == 0 || Clock::now() < deadline) {
         const auto now = Clock::now();
@@ -191,11 +217,28 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 case 'w': direction = 4; break;
                 case 's': direction = 8; break;
                 case ' ': direction = 0; break;
+                case 'r':
+                    if (queued_resets < 32) {
+                        ++queued_resets;
+                        direction = 0;
+                    } else {
+                        std::cout << "Reset queue is full." << std::endl;
+                    }
+                    break;
                 case 'q': return;
                 }
             }
         }
         socket.send(apexnet::encode(apexnet::Input{++sequence, direction}), server);
+        if (player_id && queued_resets > 0 && now >= next_retry) {
+            if (!awaiting_ack) {
+                first_attempt = now;
+                awaiting_ack = true;
+            }
+            socket.send(apexnet::encode(apexnet::Reliable{
+                {*player_id, reliable_sequence}, apexnet::Action::reset_spawn}), server);
+            next_retry = now + retry_interval;
+        }
         for (int i = 0; i < 256; ++i) {
             sockaddr_in source{};
             const auto bytes = socket.receive(source);
@@ -203,11 +246,31 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 break;
             if (!same_endpoint(server, source))
                 continue;
+            if (const auto ack = apexnet::decode_ack(*bytes)) {
+                if (awaiting_ack && player_id == ack->player && reliable_sequence == ack->sequence) {
+                    ++reliable_sequence;
+                    --queued_resets;
+                    awaiting_ack = false;
+                    next_retry = now;
+                    std::cout << "Reset acknowledged." << std::endl;
+                }
+                continue;
+            }
             const auto snapshot = apexnet::decode_snapshot(*bytes);
             if (!snapshot || (previous_tick && !apexnet::newer(snapshot->tick, *previous_tick)))
                 continue;
             previous_tick = snapshot->tick;
             last_snapshot = now;
+            if (player_id && *player_id != snapshot->recipient) {
+                if (awaiting_ack) {
+                    --queued_resets;
+                    std::cout << "Player session changed. Reset delivery is unconfirmed." << std::endl;
+                }
+                awaiting_ack = false;
+                reliable_sequence = 1;
+                next_retry = now;
+            }
+            player_id = snapshot->recipient;
             if (now >= next_print) {
                 std::cout << "Tick " << snapshot->tick << " | " << snapshot->players.size()
                           << " player(s)";
@@ -218,6 +281,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 next_print = now + 250ms;
             }
         }
+        if (awaiting_ack && now - first_attempt >= idle_timeout)
+            throw std::runtime_error("Reset delivery could not be confirmed within five seconds");
         if (now - last_snapshot >= idle_timeout)
             throw std::runtime_error("No snapshots received for five seconds");
         std::this_thread::sleep_until(now + tick_interval);
