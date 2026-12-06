@@ -303,6 +303,16 @@ void check_lobby() {
 }
 
 void check_packet_security() {
+    Secret fixture{};
+    for (std::size_t i = 0; i < fixture.size(); ++i)
+        fixture[i] = static_cast<std::uint8_t>(i);
+    const Bytes expected{0x41, 0x53, 0x01, 0, 0, 0, 0, 0, 0, 0, 7,
+        0xe1, 0x6f, 0x10, 0x1b, 0x56, 0x9d, 0x01, 0x99, 0x0d, 0x20, 0x67, 0x40,
+        0x2c, 0x06, 0x5d, 0xbe, 0x8a, 0x7a, 0x58, 0xf8};
+    AeadKey fixture_key(fixture);
+    check(fixture_key.seal({1, 2, 3, 4}, 7) == expected &&
+          fixture_key.open(expected) == Bytes({1, 2, 3, 4}),
+          "AES-GCM provider did not match the shared wire fixture");
     Secret account{}, server{}, wrong{};
     account.fill(17);
     server.fill(29);

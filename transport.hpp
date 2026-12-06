@@ -294,6 +294,7 @@ private:
                          const Pending* packet, const Send& send) {
         const bool ack = state.ack_due;
         Bytes bytes{'A', 'N', transport_version, channel};
+        bytes.reserve(datagram_header + (packet ? packet->payload.size() : 0));
         append(bytes, session, 4);
         bytes.push_back(static_cast<std::uint8_t>((packet ? 1 : 0) | (ack ? 2 : 0)));
         append(bytes, packet ? packet->sequence : 0, 4);

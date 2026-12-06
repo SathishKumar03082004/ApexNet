@@ -1,6 +1,5 @@
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <conio.h>
+#include "platform_network.hpp"
+#include "console_input.hpp"
 
 #include "transport.hpp"
 #include "simulation.hpp"
@@ -34,6 +33,9 @@
 namespace {
 
 using namespace std::chrono_literals;
+using apexnet::net::Endpoint;
+using apexnet::net::endpoint;
+using apexnet::net::same_endpoint;
 using Clock = std::chrono::steady_clock;
 constexpr auto idle_timeout = 5s;
 constexpr auto heartbeat_interval = 1s;
@@ -55,14 +57,6 @@ double milliseconds(Clock::time_point time, Clock::time_point epoch) {
     return std::chrono::duration<double, std::milli>(time - epoch).count();
 }
 
-struct Endpoint {
-    sockaddr_storage storage{};
-    int size = sizeof(storage);
-
-    const sockaddr* address() const { return reinterpret_cast<const sockaddr*>(&storage); }
-    sockaddr* address() { return reinterpret_cast<sockaddr*>(&storage); }
-};
-
 std::string endpoint_label(const Endpoint& value) {
     char host[NI_MAXHOST]{}, service[NI_MAXSERV]{};
     if (getnameinfo(value.address(), value.size, host, sizeof(host), service, sizeof(service),
@@ -79,70 +73,30 @@ std::string environment(const char* name) {
 
 unsigned setting(const char* name, unsigned default_value, unsigned min, unsigned max);
 
-struct Winsock {
-    Winsock() {
-        WSADATA data{};
-        const int error = WSAStartup(MAKEWORD(2, 2), &data);
-        if (error != 0)
-            throw std::runtime_error("WSAStartup failed (" + std::to_string(error) + ")");
-    }
-    ~Winsock() { WSACleanup(); }
-};
-
-[[noreturn]] void socket_error(const char* operation) {
-    throw std::runtime_error(std::string(operation) + " failed (" +
-                             std::to_string(WSAGetLastError()) + ")");
-}
-
 struct UdpSocket {
-    SOCKET handle = INVALID_SOCKET;
-
     explicit UdpSocket(int family, bool diagnostics = false)
-        : capture_(diagnostics ? environment("APEXNET_CAPTURE") : "",
+        : raw_(family), capture_(diagnostics ? environment("APEXNET_CAPTURE") : "",
                    diagnostics ? environment("APEXNET_TRAFFIC_LOG") : ""),
           latency_(diagnostics ? setting("APEXNET_SIM_LATENCY_MS", 0, 0, 1000) : 0),
           loss_(diagnostics ? setting("APEXNET_SIM_LOSS_PERCENT", 0, 0, 100) : 0),
           random_(diagnostics ? setting("APEXNET_SIM_SEED", std::random_device{}(), 0,
-                                        std::numeric_limits<unsigned>::max()) : 0) {
-        handle = socket(family, SOCK_DGRAM, IPPROTO_UDP);
-        if (handle == INVALID_SOCKET)
-            socket_error("socket");
-    }
-    ~UdpSocket() { closesocket(handle); }
+                                        std::numeric_limits<unsigned>::max()) : 0) {}
     UdpSocket(const UdpSocket&) = delete;
     UdpSocket& operator=(const UdpSocket&) = delete;
 
-    void nonblocking() const {
-        unsigned long mode = 1;
-        if (ioctlsocket(handle, FIONBIO, &mode) == SOCKET_ERROR)
-            socket_error("ioctlsocket");
-    }
-
-    void bind_to(const Endpoint& endpoint) const {
-        if (bind(handle, endpoint.address(), endpoint.size) == SOCKET_ERROR)
-            socket_error("bind");
-    }
+    void nonblocking() const { raw_.nonblocking(); }
+    void bind_to(const Endpoint& destination) const { raw_.bind_to(destination); }
+    void option(int level, int name, int value) const { raw_.option(level, name, value); }
 
     const apexnet::Bytes* receive(Endpoint& source) {
         pump();
-        const int size = recvfrom(handle, reinterpret_cast<char*>(receive_scratch.data()),
-                                  static_cast<int>(receive_scratch.size()), 0,
-                                  source.address(), &source.size);
-        if (size >= 0) {
-            receive_buffer.assign(receive_scratch.begin(), receive_scratch.begin() + size);
-            traffic_.received(receive_buffer.size());
-            record(apexnet::TrafficKind::received, source, receive_buffer);
-            return &receive_buffer;
-        }
-        const int error = WSAGetLastError();
-        if (error == WSAEWOULDBLOCK)
+        const int size = raw_.receive(receive_scratch.data(), receive_scratch.size(), source);
+        if (size < 0)
             return nullptr;
-        // Windows can report an oversized datagram or an ICMP port-unreachable here.
-        if (error == WSAEMSGSIZE || error == WSAECONNRESET) {
-            receive_buffer.clear();
-            return &receive_buffer;
-        }
-        socket_error("recvfrom");
+        receive_buffer.assign(receive_scratch.begin(), receive_scratch.begin() + size);
+        traffic_.received(receive_buffer.size());
+        record(apexnet::TrafficKind::received, source, receive_buffer);
+        return &receive_buffer;
     }
 
     void send(const apexnet::Bytes& bytes, const Endpoint& destination) const {
@@ -198,21 +152,13 @@ private:
     }
 
     void send_now(const apexnet::Bytes& bytes, const Endpoint& destination) const {
-        const int size = sendto(handle, reinterpret_cast<const char*>(bytes.data()),
-                                static_cast<int>(bytes.size()), 0,
-                                destination.address(), destination.size);
-        if (size == SOCKET_ERROR) {
-            const int error = WSAGetLastError();
-            if (error != WSAEWOULDBLOCK && error != WSAENOBUFS &&
-                error != WSAECONNRESET && error != WSAEHOSTUNREACH &&
-                error != WSAENETUNREACH)
-                socket_error("sendto");
-        } else {
-            traffic_.sent(static_cast<std::size_t>(size));
+        if (raw_.send(bytes.data(), bytes.size(), destination)) {
+            traffic_.sent(bytes.size());
             record(apexnet::TrafficKind::sent, destination, bytes);
         }
     }
 
+    apexnet::net::DatagramSocket raw_;
     mutable apexnet::TrafficCapture capture_;
     mutable apexnet::TrafficTracker traffic_;
     const std::chrono::milliseconds latency_;
@@ -223,36 +169,6 @@ private:
     std::array<std::uint8_t, apexnet::udp_payload_limit> receive_scratch;
     apexnet::Bytes receive_buffer;
 };
-
-Endpoint endpoint(const char* ip, std::uint16_t port) {
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-    addrinfo* result = nullptr;
-    const auto service = std::to_string(port);
-    if (getaddrinfo(ip, service.c_str(), &hints, &result) != 0)
-        throw std::runtime_error("Expected an IPv4 or IPv6 address");
-    Endpoint address;
-    address.size = static_cast<int>(result->ai_addrlen);
-    std::memcpy(&address.storage, result->ai_addr, address.size);
-    freeaddrinfo(result);
-    return address;
-}
-
-bool same_endpoint(const Endpoint& a, const Endpoint& b) {
-    if (a.storage.ss_family != b.storage.ss_family)
-        return false;
-    if (a.storage.ss_family == AF_INET) {
-        const auto& lhs = *reinterpret_cast<const sockaddr_in*>(a.address());
-        const auto& rhs = *reinterpret_cast<const sockaddr_in*>(b.address());
-        return lhs.sin_port == rhs.sin_port && lhs.sin_addr.s_addr == rhs.sin_addr.s_addr;
-    }
-    const auto& lhs = *reinterpret_cast<const sockaddr_in6*>(a.address());
-    const auto& rhs = *reinterpret_cast<const sockaddr_in6*>(b.address());
-    return lhs.sin6_port == rhs.sin6_port && lhs.sin6_scope_id == rhs.sin6_scope_id &&
-           std::memcmp(&lhs.sin6_addr, &rhs.sin6_addr, sizeof(lhs.sin6_addr)) == 0;
-}
 
 std::string ip_identity(const Endpoint& endpoint) {
     if (endpoint.storage.ss_family == AF_INET) {
@@ -674,10 +590,7 @@ void run_discovery(std::uint16_t port, const char* target) {
     const auto family = destination.storage.ss_family;
     UdpSocket socket(family);
     if (!target) {
-        const BOOL enabled = TRUE;
-        if (setsockopt(socket.handle, SOL_SOCKET, SO_BROADCAST,
-                       reinterpret_cast<const char*>(&enabled), sizeof(enabled)) == SOCKET_ERROR)
-            socket_error("setsockopt SO_BROADCAST");
+        socket.option(SOL_SOCKET, SO_BROADCAST, 1);
     }
     const auto local = endpoint(family == AF_INET ? "0.0.0.0" : "::", 0);
     socket.bind_to(local);
@@ -742,10 +655,7 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     const auto address = endpoint(ip, port);
     UdpSocket socket(address.storage.ss_family, true);
     if (std::string_view(ip) == "::") {
-        const DWORD ipv6_only = 0;
-        if (setsockopt(socket.handle, IPPROTO_IPV6, IPV6_V6ONLY,
-                       reinterpret_cast<const char*>(&ipv6_only), sizeof(ipv6_only)) == SOCKET_ERROR)
-            socket_error("setsockopt IPV6_V6ONLY");
+        socket.option(IPPROTO_IPV6, IPV6_V6ONLY, 0);
     }
     socket.bind_to(address);
     socket.nonblocking();
@@ -1252,6 +1162,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     socket.bind_to(endpoint(family == AF_INET ? "0.0.0.0" : "::", 0));
     socket.nonblocking();
 
+    apexnet::ConsoleInput keyboard(duration == 0);
     if (duration == 0)
         std::cout << "WASD moves, Space stops, P pings, F tags a nearby player, R resets, U tests echo, Q quits."
                   << "\nB spawns a marker, V sets its score, O transfers it, N destroys it, E waves."
@@ -1355,8 +1266,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             next_speed = now + 1s;
         }
         if (duration == 0) {
-            while (_kbhit()) {
-                const int key = _getch();
+            for (int key = keyboard.next(); key >= 0; key = keyboard.next()) {
                 if (entering_command) {
                     if (key == '\r' || key == 27) {
                         std::cout << '\n';
@@ -1860,17 +1770,17 @@ int main(int argc, char** argv) {
             replay_capture(argv[2], argc > 3 ? number(argv[3], 1, 1000) : 1,
                            argc > 4 ? argv[4] : "all");
         } else if ((mode == "server" || mode == "dedicated") && argc <= 6) {
-            Winsock winsock;
+            apexnet::net::SocketSystem sockets;
             const auto port = static_cast<std::uint16_t>(argc > 2 ? number(argv[2], 1, 65535) : 45000);
             const unsigned rate = argc > 4 ? number(argv[4], 1, 120) : 20;
             const unsigned capacity = argc > 5 ? number(argv[5], 1, apexnet::max_players) : 32;
             run_server(argc > 3 ? argv[3] : "127.0.0.1", port, rate, capacity);
         } else if (mode == "discover" && argc <= 4) {
-            Winsock winsock;
+            apexnet::net::SocketSystem sockets;
             const auto port = static_cast<std::uint16_t>(argc > 2 ? number(argv[2], 1, 65535) : 45000);
             run_discovery(port, argc > 3 ? argv[3] : nullptr);
         } else if (mode == "client" && argc <= 8) {
-            Winsock winsock;
+            apexnet::net::SocketSystem sockets;
             const auto port = static_cast<std::uint16_t>(argc > 3 ? number(argv[3], 1, 65535) : 45000);
             const unsigned duration = argc > 4 ? number(argv[4], 1, 86400) : 0;
             const auto direction = static_cast<std::uint8_t>(argc > 5 ? number(argv[5], 0, 15) : 0);

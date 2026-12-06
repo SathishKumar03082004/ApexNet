@@ -1,0 +1,7 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if(@apexnet_requires_openssl@)
+    find_dependency(OpenSSL COMPONENTS Crypto)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/ApexNetTargets.cmake")

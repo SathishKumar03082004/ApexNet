@@ -1,8 +1,12 @@
 # ApexNet
 
-ApexNet v7 is a C++17 UDP transport and authoritative 2D movement demo for
-Windows. It supports IPv4, IPv6, and dual-stack servers. The transport uses
+ApexNet v7 is a C++17 UDP transport, native client SDK, and authoritative 2D
+movement demo. It supports IPv4, IPv6, and dual-stack servers. The transport uses
 wire version 7. Upgrade both endpoints for paced batches and compact snapshots.
+
+See [the SDK guide](SDK.md) for Windows, Linux, macOS, Android, and iOS builds,
+static and shared distribution, the C API, Python and C# bindings, and Raylib,
+SFML, and Godot integration.
 
 ## Build and run
 

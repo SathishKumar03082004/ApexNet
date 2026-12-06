@@ -2,8 +2,16 @@
 
 #include "connection.hpp"
 
+#if defined(_WIN32) && !defined(APEXNET_USE_OPENSSL)
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+#include <memory>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -15,6 +23,16 @@ namespace apexnet {
 
 using Secret = std::array<std::uint8_t, 32>;
 
+inline void append64(Bytes& bytes, std::uint64_t value) {
+    append(bytes, static_cast<std::uint32_t>(value >> 32), 4);
+    append(bytes, static_cast<std::uint32_t>(value), 4);
+}
+
+inline std::uint64_t read64(const Bytes& bytes, std::size_t offset) {
+    return (static_cast<std::uint64_t>(read(bytes, offset, 4)) << 32) | read(bytes, offset + 4, 4);
+}
+
+#if defined(_WIN32) && !defined(APEXNET_USE_OPENSSL)
 inline void require_crypto(NTSTATUS status) {
     if (status < 0)
         throw std::runtime_error("Windows cryptographic provider failed");
@@ -37,15 +55,6 @@ inline Secret random_secret() {
     return result;
 }
 
-inline void append64(Bytes& bytes, std::uint64_t value) {
-    append(bytes, static_cast<std::uint32_t>(value >> 32), 4);
-    append(bytes, static_cast<std::uint32_t>(value), 4);
-}
-
-inline std::uint64_t read64(const Bytes& bytes, std::size_t offset) {
-    return (static_cast<std::uint64_t>(read(bytes, offset, 4)) << 32) | read(bytes, offset + 4, 4);
-}
-
 inline Secret mac(const Secret& key, const Bytes& data) {
     static const Algorithm algorithm(BCRYPT_SHA256_ALGORITHM, BCRYPT_ALG_HANDLE_HMAC_FLAG);
     Secret output{};
@@ -55,6 +64,26 @@ inline Secret mac(const Secret& key, const Bytes& data) {
                               static_cast<ULONG>(output.size())));
     return output;
 }
+#else
+inline void require_crypto(bool success) {
+    if (!success)
+        throw std::runtime_error("OpenSSL cryptographic operation failed");
+}
+
+inline Secret random_secret() {
+    Secret result{};
+    require_crypto(RAND_bytes(result.data(), static_cast<int>(result.size())) == 1);
+    return result;
+}
+
+inline Secret mac(const Secret& key, const Bytes& data) {
+    Secret output{};
+    unsigned written = 0;
+    require_crypto(HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+        data.data(), data.size(), output.data(), &written) != nullptr && written == output.size());
+    return output;
+}
+#endif
 
 inline Secret derive(const Secret& key, std::string_view purpose, const Bytes& context) {
     Bytes data(purpose.begin(), purpose.end());
@@ -72,6 +101,7 @@ inline bool equal_tag(const Secret& expected, const Bytes& actual) {
     return difference == 0;
 }
 
+#if defined(_WIN32) && !defined(APEXNET_USE_OPENSSL)
 class AeadKey {
 public:
     explicit AeadKey(const Secret& secret) {
@@ -154,6 +184,89 @@ private:
     }
     BCRYPT_KEY_HANDLE key_{};
 };
+#else
+class AeadKey {
+public:
+    explicit AeadKey(const Secret& secret) : secret_(secret) {}
+    ~AeadKey() { OPENSSL_cleanse(secret_.data(), secret_.size()); }
+    AeadKey(const AeadKey&) = delete;
+    AeadKey& operator=(const AeadKey&) = delete;
+    AeadKey(AeadKey&& other) noexcept : secret_(other.secret_) {
+        OPENSSL_cleanse(other.secret_.data(), other.secret_.size());
+    }
+    AeadKey& operator=(AeadKey&& other) noexcept {
+        if (this != &other) {
+            secret_ = other.secret_;
+            OPENSSL_cleanse(other.secret_.data(), other.secret_.size());
+        }
+        return *this;
+    }
+
+    Bytes seal(const Bytes& plaintext, std::uint64_t counter) const {
+        Bytes packet;
+        seal_into(plaintext, counter, packet);
+        return packet;
+    }
+
+    void seal_into(const Bytes& plaintext, std::uint64_t counter, Bytes& packet) const {
+        packet.assign({'A', 'S', 1});
+        append64(packet, counter);
+        packet.resize(plaintext.size() + security_overhead);
+        const auto nonce = nonce_for(packet);
+        auto ctx = context();
+        require_crypto(EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr,
+                                          secret_.data(), nonce.data()) == 1);
+        int written = 0;
+        require_crypto(EVP_EncryptUpdate(ctx.get(), nullptr, &written, packet.data(), 11) == 1);
+        auto* output = packet.data() + 11;
+        require_crypto(EVP_EncryptUpdate(ctx.get(), output, &written, plaintext.data(),
+                                         static_cast<int>(plaintext.size())) == 1);
+        int final = 0;
+        require_crypto(EVP_EncryptFinal_ex(ctx.get(), output + written, &final) == 1 &&
+            static_cast<std::size_t>(written + final) == plaintext.size() &&
+            EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, 16, output + plaintext.size()) == 1);
+    }
+
+    std::optional<Bytes> open(const Bytes& packet) const {
+        if (!envelope(packet))
+            return std::nullopt;
+        Bytes plaintext(packet.size() - security_overhead);
+        const auto nonce = nonce_for(packet);
+        auto ctx = context();
+        require_crypto(EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr,
+                                          secret_.data(), nonce.data()) == 1);
+        int written = 0;
+        require_crypto(EVP_DecryptUpdate(ctx.get(), nullptr, &written, packet.data(), 11) == 1);
+        require_crypto(EVP_DecryptUpdate(ctx.get(), plaintext.data(), &written, packet.data() + 11,
+                                         static_cast<int>(plaintext.size())) == 1);
+        auto* tag = const_cast<std::uint8_t*>(packet.data() + 11 + plaintext.size());
+        require_crypto(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16, tag) == 1);
+        int final = 0;
+        if (EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + written, &final) != 1 ||
+            static_cast<std::size_t>(written + final) != plaintext.size())
+            return std::nullopt;
+        return plaintext;
+    }
+
+    static bool envelope(const Bytes& packet) {
+        return packet.size() > security_overhead && packet[0] == 'A' && packet[1] == 'S' && packet[2] == 1;
+    }
+
+private:
+    using Context = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+    static Context context() {
+        Context ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+        require_crypto(static_cast<bool>(ctx));
+        return ctx;
+    }
+    static std::array<std::uint8_t, 12> nonce_for(const Bytes& packet) {
+        std::array<std::uint8_t, 12> nonce{};
+        std::copy_n(packet.data() + 3, 8, nonce.begin() + 4);
+        return nonce;
+    }
+    Secret secret_;
+};
+#endif
 
 struct ReplayWindow {
     bool allows(std::uint64_t counter) const {
