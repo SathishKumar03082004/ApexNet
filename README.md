@@ -24,8 +24,9 @@ In a second window, set `APEXNET_KEY` to the same value and run the client.
 
 Use WASD to move, Space to stop, **R** to reset to spawn, **U** for an unordered
 2,500-byte echo, **F** to tag a nearby player, and Q to quit. A star marks your
-predicted position. The console also shows the remote view tick and estimated
-round-trip time. Start another client to see interpolation and try tagging a
+predicted position. Press **P** for an immediate ping. The console also shows
+the remote view tick, latest ping, smoothed RTT, jitter, packet loss, and
+upload/download rates. Start another client to see interpolation and try tagging a
 nearby player. For an automated check, run
 `apexnet client 127.0.0.1 45000 3 2 verify`. It checks the reset, fragmented echo,
 and historical tag response.
@@ -259,6 +260,57 @@ packet batching and encryption run across peers in parallel. The simulation
 and inbound application dispatch stay ordered on the main thread. Each packet
 thread reuses pooled plaintext and encrypted buffers. The socket also reuses
 its receive buffers.
+
+## Network diagnostics and replay
+
+The client measures heartbeat RTT automatically and can send an immediate
+probe with **P**. The displayed smoothed RTT uses heartbeat samples. Link
+jitter is the smoothed absolute difference between consecutive batch RTT
+samples. Loss estimates count expired or unacknowledged data batches against
+all resolved data batches for the current link. Upload and download show
+measured UDP payload throughput in KiB/s.
+
+Set `APEXNET_DASHBOARD` before starting the dedicated server to write a live,
+auto-refreshing HTML dashboard. It shows measured simulation Hz, tick work
+time, traffic, simulated drops, rejection counters, and per-client RTT,
+jitter, loss, throughput, pacing target, and snapshot frequency.
+
+```powershell
+$env:APEXNET_DASHBOARD = "$PWD\build\dashboard.html"
+.\build\apexnet.exe dedicated
+```
+
+Open `build\dashboard.html` in a browser. The dashboard is a local file.
+
+Optional environment settings on either endpoint:
+
+| Setting | Effect |
+| --- | --- |
+| `APEXNET_TRAFFIC_LOG` | CSV log with timestamps, source or destination, direction, size, and visible packet type |
+| `APEXNET_CAPTURE` | Binary `.apxcap` recording of wire datagrams and simulated drops. Clients also record accepted player-position snapshots for offline replay. |
+| `APEXNET_SIM_LATENCY_MS` | Outbound UDP delay, 0–1,000 ms |
+| `APEXNET_SIM_LOSS_PERCENT` | Random outbound UDP drop probability, 0–100 |
+| `APEXNET_SIM_SEED` | Optional unsigned seed for repeatable drop decisions on that endpoint |
+
+Use distinct paths for the server dashboard, server and client captures, and
+CSV logs. Captures preserve gameplay datagrams as ciphertext. Client
+recordings also contain the player IDs and positions shown in decoded
+snapshots. Stop the client with **Q** to close and flush its recording.
+
+```powershell
+$env:APEXNET_CAPTURE = "$PWD\build\client.apxcap"
+$env:APEXNET_TRAFFIC_LOG = "$PWD\build\client-traffic.csv"
+$env:APEXNET_SIM_LATENCY_MS = "75"
+$env:APEXNET_SIM_LOSS_PERCENT = "5"
+.\build\apexnet.exe client
+.\build\apexnet.exe inspect .\build\client.apxcap 30
+.\build\apexnet.exe replay .\build\client.apxcap 4 snapshots
+```
+
+`inspect` lists up to 80 records by default. A limit of zero lists all
+records. `replay` plays the original timing divided by the speed multiplier.
+It can show `all`, `traffic`, or `snapshots`. Replay runs offline and leaves
+live sessions untouched.
 
 ## v7 datagram format
 

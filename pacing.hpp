@@ -1,6 +1,7 @@
 #pragma once
 
 #include "transport.hpp"
+#include "diagnostics.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,9 +91,10 @@ public:
           rate_(std::max(8192.0, ceiling_ / 2)) {}
 
     double bytes_per_second() const { return rate_; }
-    double rtt_ms() const { return rtt_ms_; }
-    std::size_t sent_datagrams() const { return sent_count_; }
-    std::size_t sent_bytes() const { return sent_bytes_; }
+    double rtt_ms() const { return measurements_.smoothed_rtt_ms; }
+    std::size_t sent_datagrams() const { return measurements_.tx_packets; }
+    std::size_t sent_bytes() const { return measurements_.tx_bytes; }
+    const LinkMeasurements& measurements() const { return measurements_; }
 
     double snapshot_hz(unsigned simulation_hz, double snapshot_wire_bytes) const {
         const auto affordable = 0.55 * rate_ / std::max(1.0, snapshot_wire_bytes);
@@ -111,13 +113,14 @@ public:
         auto batch = decode_batch(bytes, session);
         if (!batch)
             return std::nullopt;
+        measurements_.received(bytes.size() + security_overhead);
         if (batch->ack) {
             for (auto packet = outstanding_.begin(); packet != outstanding_.end();) {
                 if (AckWindow::contains(packet->first, *batch->ack, batch->ack_bits)) {
                     observe(now, packet->second);
                     packet = outstanding_.erase(packet);
                 } else if (newer(*batch->ack, packet->first) && *batch->ack - packet->first > 32) {
-                    ++losses_;
+                    record_loss();
                     packet = outstanding_.erase(packet);
                 } else {
                     ++packet;
@@ -152,8 +155,7 @@ public:
             field(8, ack_due_ ? *received_.latest : 0);
             field(12, ack_due_ ? received_.bits : 0);
             send(batch);
-            ++sent_count_;
-            sent_bytes_ += batch.size() + security_overhead;
+            measurements_.sent(batch.size() + security_overhead);
             if (data)
                 outstanding_.insert_or_assign(sequence, now);
             ack_due_ = false;
@@ -192,8 +194,13 @@ private:
     void observe(Clock::time_point received, Clock::time_point sent) {
         const auto sample = std::max(0.0, std::chrono::duration<double, std::milli>(received - sent).count());
         best_ms_ = std::min(best_ms_, sample);
-        rtt_ms_ = acknowledged_ || rtt_ms_ > 0 ? 0.875 * rtt_ms_ + 0.125 * sample : sample;
+        measurements_.ack(sample);
         ++acknowledged_;
+    }
+
+    void record_loss() {
+        ++losses_;
+        measurements_.lost();
     }
 
     void update(Clock::time_point now) {
@@ -205,10 +212,10 @@ private:
         last_update_ = now;
         credit_ = std::min(std::clamp(rate_ * 0.06, 1200.0, 4800.0), credit_ + rate_ * elapsed);
         reserve_ = std::min(1200.0, reserve_ + elapsed * 2400);
-        const auto timeout = std::chrono::duration<double, std::milli>(std::max(350.0, rtt_ms_ * 4));
+        const auto timeout = std::chrono::duration<double, std::milli>(std::max(350.0, rtt_ms() * 4));
         for (auto packet = outstanding_.begin(); packet != outstanding_.end();) {
             if (now - packet->second >= timeout || outstanding_.size() > 256) {
-                ++losses_;
+                record_loss();
                 packet = outstanding_.erase(packet);
             } else {
                 ++packet;
@@ -216,11 +223,11 @@ private:
         }
         if (now - last_adjustment_ < std::chrono::milliseconds(250))
             return;
-        if (losses_ || (acknowledged_ && rtt_ms_ > best_ms_ * 1.5 + 25)) {
+        if (losses_ || (acknowledged_ && rtt_ms() > best_ms_ * 1.5 + 25)) {
             rate_ = std::max(8192.0, rate_ * 0.7);
             snapshot_scale_ = std::max(0.2, snapshot_scale_ * 0.8);
             // Allow the RTT floor to recover after a route change.
-            best_ms_ = std::min(rtt_ms_, best_ms_ * 1.05 + 1);
+            best_ms_ = std::min(rtt_ms(), best_ms_ * 1.05 + 1);
         } else if (acknowledged_) {
             rate_ = std::min(ceiling_, rate_ + 4096);
             snapshot_scale_ = std::min(1.0, snapshot_scale_ + 0.05);
@@ -231,7 +238,7 @@ private:
 
     double ceiling_, rate_;
     double credit_ = 2400, reserve_ = 1200;
-    double snapshot_scale_ = 1, rtt_ms_ = 0, best_ms_ = 1e9;
+    double snapshot_scale_ = 1, best_ms_ = 1e9;
     std::uint32_t next_sequence_ = 0;
     std::optional<Clock::time_point> last_update_;
     Clock::time_point last_adjustment_{};
@@ -239,7 +246,7 @@ private:
     AckWindow received_;
     bool ack_due_ = false;
     unsigned acknowledged_ = 0, losses_ = 0;
-    std::size_t sent_count_ = 0, sent_bytes_ = 0;
+    LinkMeasurements measurements_;
 };
 
 } // namespace apexnet

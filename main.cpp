@@ -9,6 +9,8 @@
 #include "authentication.hpp"
 #include "pacing.hpp"
 #include "packet_workers.hpp"
+#include "diagnostics.hpp"
+#include "dashboard.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,9 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -59,6 +63,22 @@ struct Endpoint {
     sockaddr* address() { return reinterpret_cast<sockaddr*>(&storage); }
 };
 
+std::string endpoint_label(const Endpoint& value) {
+    char host[NI_MAXHOST]{}, service[NI_MAXSERV]{};
+    if (getnameinfo(value.address(), value.size, host, sizeof(host), service, sizeof(service),
+                    NI_NUMERICHOST | NI_NUMERICSERV) != 0)
+        return "unknown";
+    return "[" + std::string(host) + "]:" + service;
+}
+
+std::string environment(const char* name) {
+    if (const auto* value = std::getenv(name))
+        return value;
+    return {};
+}
+
+unsigned setting(const char* name, unsigned default_value, unsigned min, unsigned max);
+
 struct Winsock {
     Winsock() {
         WSADATA data{};
@@ -75,9 +95,16 @@ struct Winsock {
 }
 
 struct UdpSocket {
-    SOCKET handle;
+    SOCKET handle = INVALID_SOCKET;
 
-    explicit UdpSocket(int family) : handle(socket(family, SOCK_DGRAM, IPPROTO_UDP)) {
+    explicit UdpSocket(int family, bool diagnostics = false)
+        : capture_(diagnostics ? environment("APEXNET_CAPTURE") : "",
+                   diagnostics ? environment("APEXNET_TRAFFIC_LOG") : ""),
+          latency_(diagnostics ? setting("APEXNET_SIM_LATENCY_MS", 0, 0, 1000) : 0),
+          loss_(diagnostics ? setting("APEXNET_SIM_LOSS_PERCENT", 0, 0, 100) : 0),
+          random_(diagnostics ? setting("APEXNET_SIM_SEED", std::random_device{}(), 0,
+                                        std::numeric_limits<unsigned>::max()) : 0) {
+        handle = socket(family, SOCK_DGRAM, IPPROTO_UDP);
         if (handle == INVALID_SOCKET)
             socket_error("socket");
     }
@@ -97,11 +124,14 @@ struct UdpSocket {
     }
 
     const apexnet::Bytes* receive(Endpoint& source) {
+        pump();
         const int size = recvfrom(handle, reinterpret_cast<char*>(receive_scratch.data()),
                                   static_cast<int>(receive_scratch.size()), 0,
                                   source.address(), &source.size);
         if (size >= 0) {
             receive_buffer.assign(receive_scratch.begin(), receive_scratch.begin() + size);
+            traffic_.received(receive_buffer.size());
+            record(apexnet::TrafficKind::received, source, receive_buffer);
             return &receive_buffer;
         }
         const int error = WSAGetLastError();
@@ -116,6 +146,58 @@ struct UdpSocket {
     }
 
     void send(const apexnet::Bytes& bytes, const Endpoint& destination) const {
+        if (loss_ || latency_.count()) {
+            const std::lock_guard<std::mutex> lock(simulation_mutex_);
+            if ((loss_ && std::uniform_int_distribution<unsigned>(0, 99)(random_) < loss_) ||
+                pending_.size() >= 4096) {
+                traffic_.dropped();
+                record(apexnet::TrafficKind::dropped, destination, bytes);
+                return;
+            }
+            if (latency_.count()) {
+                pending_.push_back({Clock::now() + latency_, destination, bytes});
+                return;
+            }
+        }
+        send_now(bytes, destination);
+    }
+
+    apexnet::TrafficTotals traffic() const { return traffic_.totals(); }
+    std::chrono::milliseconds simulated_latency() const { return latency_; }
+    bool records_snapshots() const { return capture_.records_snapshots(); }
+    void record_snapshot(const apexnet::Snapshot& snapshot) {
+        capture_.record(apexnet::TrafficKind::snapshot, {}, apexnet::encode(snapshot));
+    }
+
+private:
+    struct DelayedDatagram {
+        Clock::time_point due;
+        Endpoint destination;
+        apexnet::Bytes bytes;
+    };
+
+    void pump() {
+        if (!latency_.count())
+            return;
+        for (;;) {
+            std::optional<DelayedDatagram> packet;
+            {
+                const std::lock_guard<std::mutex> lock(simulation_mutex_);
+                if (pending_.empty() || pending_.front().due > Clock::now())
+                    return;
+                packet.emplace(std::move(pending_.front()));
+                pending_.pop_front();
+            }
+            send_now(packet->bytes, packet->destination);
+        }
+    }
+
+    void record(apexnet::TrafficKind kind, const Endpoint& address, const apexnet::Bytes& bytes) const {
+        if (capture_.enabled())
+            capture_.record(kind, endpoint_label(address), bytes);
+    }
+
+    void send_now(const apexnet::Bytes& bytes, const Endpoint& destination) const {
         const int size = sendto(handle, reinterpret_cast<const char*>(bytes.data()),
                                 static_cast<int>(bytes.size()), 0,
                                 destination.address(), destination.size);
@@ -125,10 +207,19 @@ struct UdpSocket {
                 error != WSAECONNRESET && error != WSAEHOSTUNREACH &&
                 error != WSAENETUNREACH)
                 socket_error("sendto");
+        } else {
+            traffic_.sent(static_cast<std::size_t>(size));
+            record(apexnet::TrafficKind::sent, destination, bytes);
         }
     }
 
-private:
+    mutable apexnet::TrafficCapture capture_;
+    mutable apexnet::TrafficTracker traffic_;
+    const std::chrono::milliseconds latency_;
+    const unsigned loss_;
+    mutable std::mutex simulation_mutex_;
+    mutable std::mt19937 random_;
+    mutable std::deque<DelayedDatagram> pending_;
     std::array<std::uint8_t, apexnet::udp_payload_limit> receive_scratch;
     apexnet::Bytes receive_buffer;
 };
@@ -363,6 +454,7 @@ struct Peer {
     apexnet::PacketPacer pacer{};
     double snapshot_credit = 1;
     double snapshot_wire_bytes = 0;
+    apexnet::SpeedMeter dashboard_speed;
 };
 
 apexnet::Bytes encode_status(const apexnet::Lobby& lobby, const Peer& viewer,
@@ -638,13 +730,17 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     const auto banned = read_bans();
     const auto server_secret = apexnet::random_secret();
     const auto bandwidth = setting("APEXNET_BANDWIDTH_KIB", apexnet::PacketPacer::default_kib, 8, 1024);
+    const auto dashboard_path = environment("APEXNET_DASHBOARD");
+    if (!dashboard_path.empty() && (dashboard_path == environment("APEXNET_CAPTURE") ||
+                                    dashboard_path == environment("APEXNET_TRAFFIC_LOG")))
+        throw std::runtime_error("Dashboard, capture and traffic log require separate paths");
     const auto threads = setting("APEXNET_PACKET_THREADS",
         std::clamp(std::thread::hardware_concurrency(), 1u, 4u), 1, 8);
     apexnet::PacketWorkers packet_workers(threads);
     IngressLimits ingress;
     std::map<apexnet::Bytes, std::uint32_t> used_tickets;
     const auto address = endpoint(ip, port);
-    UdpSocket socket(address.storage.ss_family);
+    UdpSocket socket(address.storage.ss_family, true);
     if (std::string_view(ip) == "::") {
         const DWORD ipv6_only = 0;
         if (setsockopt(socket.handle, IPPROTO_IPV6, IPV6_V6ONLY,
@@ -678,7 +774,14 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     auto next_roster = epoch;
     auto next_cleanup = epoch;
     auto next_report = epoch + 5s;
+    auto next_dashboard = epoch;
+    auto last_dashboard = epoch;
+    std::uint32_t dashboard_tick = 0;
+    double tick_work_ms = 0;
+    bool dashboard_error_reported = false;
+    apexnet::SpeedMeter server_speed;
     unsigned rejected = 0, limited = 0, invalid_input = 0;
+    std::uint64_t total_rejected = 0, total_limited = 0, total_invalid = 0;
     for (;;) {
         const auto now = Clock::now();
         const auto seconds = milliseconds(now, epoch) / 1000;
@@ -697,6 +800,9 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
             if (rejected || limited || invalid_input)
                 std::cout << "Rejected datagrams: " << rejected << ", blocked or rate-limited: "
                           << limited << ", invalid inputs: " << invalid_input << std::endl;
+            total_rejected += rejected;
+            total_limited += limited;
+            total_invalid += invalid_input;
             rejected = limited = invalid_input = 0;
             next_report = now + 5s;
         }
@@ -835,6 +941,7 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                             saved->pacer = apexnet::PacketPacer(bandwidth);
                             saved->snapshot_credit = 1;
                             saved->snapshot_wire_bytes = 0;
+                            saved->dashboard_speed = apexnet::SpeedMeter{};
                             saved->publisher = apexnet::WorldPublisher{};
                             secure(*saved);
                             reply(Kind::welcome, id, &*saved);
@@ -1028,7 +1135,8 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
             }
         }
 
-        if (now >= next_tick) {
+        const bool advanced = now >= next_tick;
+        if (advanced) {
             ++tick;
             const auto time_ms = static_cast<std::uint64_t>(milliseconds(now, epoch));
             auto world = markers.entities();
@@ -1087,6 +1195,49 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                 flush_encrypted(socket, peer.address, *peer.crypto, peer.pacer, peer.link,
                                 now, peer.transport_session);
         });
+        if (advanced) {
+            const auto work = milliseconds(Clock::now(), now);
+            tick_work_ms = tick_work_ms == 0 ? work : 0.875 * tick_work_ms + 0.125 * work;
+        }
+        if (!dashboard_path.empty() && now >= next_dashboard) {
+            apexnet::ServerDashboard stats;
+            stats.capacity = capacity;
+            stats.tick_rate = tick_rate;
+            stats.packet_threads = threads;
+            stats.tick = tick;
+            stats.uptime = seconds;
+            stats.actual_tick_rate = dashboard_tick != 0 && now > last_dashboard
+                ? (tick - dashboard_tick) / std::chrono::duration<double>(now - last_dashboard).count() : 0;
+            stats.work_ms = tick_work_ms;
+            stats.traffic = socket.traffic();
+            stats.rates = server_speed.sample(seconds, stats.traffic.tx_bytes, stats.traffic.rx_bytes);
+            stats.rejected = total_rejected + rejected;
+            stats.limited = total_limited + limited;
+            stats.invalid_input = total_invalid + invalid_input;
+            for (auto& peer : peers) {
+                if (!peer.session_confirmed)
+                    continue;
+                ++stats.active;
+                const auto* room = lobby.room(peer.player.id);
+                const auto* member = lobby.member(peer.player.id);
+                const auto& link = peer.pacer.measurements();
+                stats.clients.push_back({peer.player.id, room ? room->id : 0, endpoint_label(peer.address),
+                    member && member->spectator ? "Spectator" : member ? "Player" : "Lobby",
+                    link, peer.dashboard_speed.sample(seconds, link.tx_bytes, link.rx_bytes),
+                    peer.pacer.bytes_per_second(), peer.pacer.snapshot_hz(tick_rate, peer.snapshot_wire_bytes)});
+            }
+            try {
+                apexnet::write_dashboard(dashboard_path, stats);
+                dashboard_error_reported = false;
+            } catch (const std::runtime_error& error) {
+                if (!dashboard_error_reported)
+                    std::cerr << "Dashboard: " << error.what() << '\n';
+                dashboard_error_reported = true;
+            }
+            dashboard_tick = tick;
+            last_dashboard = now;
+            next_dashboard = now + 1s;
+        }
         std::this_thread::sleep_until(std::min(next_tick, now + 5ms));
     }
 }
@@ -1097,12 +1248,12 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     const auto bandwidth = setting("APEXNET_BANDWIDTH_KIB", apexnet::PacketPacer::default_kib, 8, 1024);
     const auto server = endpoint(ip, port);
     const auto family = server.storage.ss_family;
-    UdpSocket socket(family);
+    UdpSocket socket(family, true);
     socket.bind_to(endpoint(family == AF_INET ? "0.0.0.0" : "::", 0));
     socket.nonblocking();
 
     if (duration == 0)
-        std::cout << "WASD moves, Space stops, F tags a nearby player, R resets, U tests echo, Q quits."
+        std::cout << "WASD moves, Space stops, P pings, F tags a nearby player, R resets, U tests echo, Q quits."
                   << "\nB spawns a marker, V sets its score, O transfers it, N destroys it, E waves."
                   << "\nPress : then type a lobby command. Try :rooms."
                   << std::endl;
@@ -1112,6 +1263,9 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     auto next_control = start;
     auto next_input = start;
     auto next_print = start;
+    auto next_speed = start;
+    apexnet::SpeedMeter speed;
+    apexnet::ByteRates client_rates;
     const auto deadline = start + std::chrono::seconds(duration);
     auto nonce = new_nonce();
     std::optional<apexnet::SecureChannel> crypto;
@@ -1144,7 +1298,10 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     bool marker_requested = false, score_requested = false, event_requested = false;
     bool event_received = false, delete_requested = false, marker_removed = false;
     std::optional<Clock::time_point> marker_ready;
-    double probe_sent = 0;
+    std::map<std::uint32_t, double> probes;
+    bool ping_requested = false;
+    std::optional<std::uint32_t> manual_probe;
+    double ping_ms = 0;
     double view_time = 0;
     bool tag_requested = false;
     bool tag_sent = false;
@@ -1192,6 +1349,11 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     };
     while (!quitting && (duration == 0 || Clock::now() < deadline)) {
         const auto now = Clock::now();
+        if (now >= next_speed) {
+            const auto traffic = socket.traffic();
+            client_rates = speed.sample(milliseconds(now, start) / 1000, traffic.tx_bytes, traffic.rx_bytes);
+            next_speed = now + 1s;
+        }
         if (duration == 0) {
             while (_kbhit()) {
                 const int key = _getch();
@@ -1221,6 +1383,12 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 case 'w': direction = 4; break;
                 case 's': direction = 8; break;
                 case ' ': direction = 0; break;
+                case 'p':
+                    if (connected && !manual_probe) {
+                        ping_requested = true;
+                        next_control = now;
+                    }
+                    break;
                 case 'f': tag_requested = true; break;
                 case 'r':
                     if (!connected)
@@ -1355,13 +1523,24 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     last_heartbeat = now;
                     next_control = now;
                 }
+                const auto sent = probes.find(control->probe);
                 if (control->kind == Kind::pong && session != 0 && control->session == session &&
-                    control->probe == probe &&
+                    sent != probes.end() &&
                     (!last_pong || apexnet::newer(control->probe, *last_pong))) {
                     last_pong = control->probe;
                     last_heartbeat = now;
-                    server_clock.observe(probe_sent, milliseconds(now, start),
+                    const auto arrival = milliseconds(Clock::now(), start);
+                    ping_ms = arrival - sent->second;
+                    probes.erase(sent);
+                    server_clock.observe(arrival - ping_ms, arrival,
                                          static_cast<double>(apexnet::clock_stamp(*control)));
+                    if (manual_probe && *manual_probe == control->probe) {
+                        std::cout << "Ping " << static_cast<unsigned>(ping_ms) << " ms." << std::endl;
+                        manual_probe.reset();
+                    } else if (manual_probe && apexnet::newer(control->probe, *manual_probe)) {
+                        std::cout << "Ping did not receive a reply." << std::endl;
+                        manual_probe.reset();
+                    }
                     if (!connected)
                         std::cout << (resumed ? "Recovered" : "Connected") << " player " << player_id
                                   << " in session " << session << '.' << std::endl;
@@ -1458,6 +1637,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     }
                     if (const auto* self = apexnet::find_player(snapshot, player_id)) {
                         prediction.reconcile(snapshot.tick, *self, tick_rate);
+                        if (socket.records_snapshots())
+                            socket.record_snapshot(snapshot);
                         saw_snapshot = interpolation.push(std::move(snapshot), milliseconds(now, start));
                     }
                 }
@@ -1472,6 +1653,9 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             auth_request.clear();
             direct_replay.clear();
             probe = 0;
+            probes.clear();
+            manual_probe.reset();
+            ping_requested = false;
             last_pong.reset();
             connected = false;
             reported_full = false;
@@ -1507,7 +1691,13 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             } else {
                 apexnet::Control control{Kind::ping, nonce, session};
                 control.probe = ++probe;
-                probe_sent = milliseconds(now, start);
+                probes[probe] = milliseconds(now, start);
+                if (probes.size() > 16)
+                    probes.erase(probes.begin());
+                if (ping_requested) {
+                    manual_probe = probe;
+                    ping_requested = false;
+                }
                 socket.send(crypto->seal(apexnet::encode(control)), server);
             }
             next_control = now + (session == 0 ? handshake_interval : heartbeat_interval);
@@ -1559,10 +1749,15 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     }
                     if (now >= next_print) {
                         const auto& self = prediction.player();
+                        const auto& link = pacer.measurements();
                         std::cout << "Tick " << latest.tick << " | " << self.id << "* ("
                                   << self.x / 1000.0 << ", " << self.y / 1000.0 << ") | view "
-                                  << render.tick << " | RTT " << static_cast<unsigned>(server_clock.rtt())
-                                  << " ms | send target "
+                                  << render.tick << " | ping " << static_cast<unsigned>(ping_ms)
+                                  << " ms | RTT " << static_cast<unsigned>(server_clock.rtt())
+                                  << " ms | jitter " << static_cast<unsigned>(link.jitter_ms)
+                                  << " ms | loss " << static_cast<unsigned>(link.loss_percent())
+                                  << "% | up " << client_rates.upload / 1024 << " down "
+                                  << client_rates.download / 1024 << " KiB/s | send target "
                                   << static_cast<unsigned>(pacer.bytes_per_second() / 1024) << " KiB/s";
                         for (const auto& player : render.players)
                             if (player.id != player_id)
@@ -1582,7 +1777,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
         bool confirmed = false;
         for (int attempt = 0; attempt < 3 && !confirmed; ++attempt) {
             socket.send(crypto->seal(request), server);
-            const auto until = Clock::now() + 100ms;
+            const auto until = Clock::now() + 100ms + 2 * socket.simulated_latency();
             while (!confirmed && Clock::now() < until) {
                 Endpoint source;
                 if (const auto wire = socket.receive(source)) {
@@ -1617,12 +1812,54 @@ unsigned number(std::string_view value, unsigned min, unsigned max) {
     return result;
 }
 
+void inspect_capture(const std::string& path, unsigned limit) {
+    apexnet::CaptureReader capture(path);
+    unsigned shown = 0;
+    while (!limit || shown < limit) {
+        const auto entry = capture.next();
+        if (!entry)
+            break;
+        apexnet::show_record(std::cout, *entry);
+        ++shown;
+    }
+    std::cout << "Inspected " << shown << " records." << std::endl;
+}
+
+void replay_capture(const std::string& path, unsigned speed, std::string_view filter) {
+    if (filter != "all" && filter != "traffic" && filter != "snapshots")
+        throw std::runtime_error("Replay filter must be all, traffic, or snapshots");
+    apexnet::CaptureReader capture(path);
+    const auto start = Clock::now();
+    std::optional<std::uint64_t> first;
+    std::size_t played = 0;
+    while (const auto entry = capture.next()) {
+        const bool snapshot = entry->kind == apexnet::TrafficKind::snapshot;
+        if ((filter == "snapshots" && !snapshot) || (filter == "traffic" && snapshot))
+            continue;
+        if (!first)
+            first = entry->time_us;
+        const auto elapsed = (entry->time_us - *first) / speed;
+        if (elapsed > 24ULL * 60 * 60 * 1000000)
+            throw std::runtime_error("Replay is longer than 24 hours at the selected speed");
+        std::this_thread::sleep_until(start + std::chrono::microseconds(elapsed));
+        apexnet::show_record(std::cout, *entry);
+        std::cout.flush();
+        ++played;
+    }
+    std::cout << "Replayed " << played << " records offline." << std::endl;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
-        if ((mode == "server" || mode == "dedicated") && argc <= 6) {
+        if (mode == "inspect" && (argc == 3 || argc == 4)) {
+            inspect_capture(argv[2], argc == 4 ? number(argv[3], 0, 1000000) : 80);
+        } else if (mode == "replay" && argc >= 3 && argc <= 5) {
+            replay_capture(argv[2], argc > 3 ? number(argv[3], 1, 1000) : 1,
+                           argc > 4 ? argv[4] : "all");
+        } else if ((mode == "server" || mode == "dedicated") && argc <= 6) {
             Winsock winsock;
             const auto port = static_cast<std::uint16_t>(argc > 2 ? number(argv[2], 1, 65535) : 45000);
             const unsigned rate = argc > 4 ? number(argv[4], 1, 120) : 20;
@@ -1645,6 +1882,8 @@ int main(int argc, char** argv) {
         } else {
             std::cout << "apexnet dedicated [port] [bind-ip] [tick-hz] [capacity]\n"
                       << "apexnet discover [port] [target-ip]\n"
+                      << "apexnet inspect CAPTURE [limit]\n"
+                      << "apexnet replay CAPTURE [speed] [all|traffic|snapshots]\n"
                       << "apexnet client [server-ip] [port] [duration] [direction] "
                          "[verify|replicate|none] [lobby-command]\n";
             return argc == 1 ? 0 : 1;

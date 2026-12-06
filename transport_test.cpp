@@ -5,9 +5,11 @@
 #include "authentication.hpp"
 #include "pacing.hpp"
 #include "packet_workers.hpp"
+#include "dashboard.hpp"
 
 #include <iostream>
 #include <stdexcept>
+#include <sstream>
 
 using namespace apexnet;
 using namespace std::chrono_literals;
@@ -441,6 +443,68 @@ void check_compact_snapshots_and_workers() {
           "parallel encode skipped work or produced inconsistent packets");
 }
 
+void check_network_diagnostics() {
+    LinkMeasurements link;
+    link.sent(100);
+    link.received(75);
+    link.ack(40);
+    link.ack(80);
+    link.lost();
+    check(link.tx_packets == 1 && link.rx_bytes == 75 && link.latest_rtt_ms == 80 &&
+          link.smoothed_rtt_ms == 45 && link.jitter_ms == 5 &&
+          link.loss_percent() > 33 && link.loss_percent() < 34, "incorrect network measurements");
+    SpeedMeter meter;
+    meter.sample(2, 500, 100);
+    const auto rates = meter.sample(4, 700, 400);
+    check(rates.upload == 100 && rates.download == 150, "incorrect throughput rates");
+
+    const auto suffix = std::to_string(Link::Clock::now().time_since_epoch().count());
+    struct Files {
+        std::string capture, traffic, dashboard;
+        ~Files() {
+            std::error_code error;
+            std::filesystem::remove(capture, error);
+            std::filesystem::remove(traffic, error);
+            std::filesystem::remove(dashboard, error);
+        }
+    } paths{"capture-" + suffix, "traffic-" + suffix, "dashboard-" + suffix};
+    const Snapshot snapshot{42, 1, {{1, 42000, 10000}}, 55};
+    const Bytes datagram{'A', 'C', 1, 9, 0, 0};
+    {
+        TrafficCapture writer(paths.capture, paths.traffic);
+        writer.record(TrafficKind::dropped, "[127.0.0.1]:45000", datagram);
+        writer.record(TrafficKind::snapshot, {}, encode(snapshot));
+    }
+    {
+        CaptureReader reader(paths.capture);
+        const auto raw = reader.next();
+        const auto frame = reader.next();
+        check(raw && raw->kind == TrafficKind::dropped && raw->payload == datagram &&
+              raw->endpoint == "[127.0.0.1]:45000" && frame && frame->time_us >= raw->time_us &&
+              frame->kind == TrafficKind::snapshot && !reader.next(), "capture round trip failed");
+        std::ostringstream output;
+        show_record(output, *frame);
+        check(output.str().find("tick 42 | 1 (42.000, 10.000)") != std::string::npos,
+              "snapshot replay lost frame data");
+    }
+    std::ifstream traffic(paths.traffic);
+    std::string line;
+    std::getline(traffic, line);
+    std::getline(traffic, line);
+    check(line.find(",drop,[127.0.0.1]:45000,6,") != std::string::npos, "CSV traffic logging failed");
+    traffic.close();
+    ServerDashboard stats;
+    stats.active = 1;
+    stats.clients.push_back({1, 2, "<local>", "Player", link, rates, 8192, 20});
+    write_dashboard(paths.dashboard, stats);
+    stats.tick = 42;
+    write_dashboard(paths.dashboard, stats);
+    std::ifstream page(paths.dashboard);
+    const std::string html((std::istreambuf_iterator<char>(page)), {});
+    check(html.find("Tick 42") != std::string::npos &&
+          html.find("&lt;local&gt;") != std::string::npos, "dashboard refresh or escaping failed");
+}
+
 int main() {
     try {
         check_modes_and_retries();
@@ -455,6 +519,7 @@ int main() {
         check_packet_security();
         check_pacing();
         check_compact_snapshots_and_workers();
+        check_network_diagnostics();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
