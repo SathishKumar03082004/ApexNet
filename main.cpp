@@ -2,13 +2,16 @@
 #include <ws2tcpip.h>
 #include <conio.h>
 
-#include "apexnet.hpp"
+#include "transport.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstring>
 #include <iostream>
+#include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,9 +21,19 @@ namespace {
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-constexpr auto tick_interval = 50ms;
+constexpr auto client_interval = 20ms;
 constexpr auto idle_timeout = 5s;
-constexpr auto retry_interval = 200ms;
+constexpr std::uint8_t state_channel = 0;
+constexpr std::uint8_t reset_channel = 1;
+constexpr std::uint8_t test_channel = 2;
+
+struct Endpoint {
+    sockaddr_storage storage{};
+    int size = sizeof(storage);
+
+    const sockaddr* address() const { return reinterpret_cast<const sockaddr*>(&storage); }
+    sockaddr* address() { return reinterpret_cast<sockaddr*>(&storage); }
+};
 
 struct Winsock {
     Winsock() {
@@ -38,9 +51,9 @@ struct Winsock {
 }
 
 struct UdpSocket {
-    SOCKET handle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET handle;
 
-    UdpSocket() {
+    explicit UdpSocket(int family) : handle(socket(family, SOCK_DGRAM, IPPROTO_UDP)) {
         if (handle == INVALID_SOCKET)
             socket_error("socket");
     }
@@ -54,12 +67,16 @@ struct UdpSocket {
             socket_error("ioctlsocket");
     }
 
-    std::optional<apexnet::Bytes> receive(sockaddr_in& source) const {
-        std::array<std::uint8_t, 512> buffer{};
-        int source_length = sizeof(source);
+    void bind_to(const Endpoint& endpoint) const {
+        if (bind(handle, endpoint.address(), endpoint.size) == SOCKET_ERROR)
+            socket_error("bind");
+    }
+
+    std::optional<apexnet::Bytes> receive(Endpoint& source) const {
+        std::array<std::uint8_t, apexnet::datagram_limit> buffer{};
         const int size = recvfrom(handle, reinterpret_cast<char*>(buffer.data()),
                                   static_cast<int>(buffer.size()), 0,
-                                  reinterpret_cast<sockaddr*>(&source), &source_length);
+                                  source.address(), &source.size);
         if (size >= 0)
             return apexnet::Bytes(buffer.begin(), buffer.begin() + size);
         const int error = WSAGetLastError();
@@ -71,11 +88,10 @@ struct UdpSocket {
         socket_error("recvfrom");
     }
 
-    void send(const apexnet::Bytes& bytes, const sockaddr_in& destination) const {
+    void send(const apexnet::Bytes& bytes, const Endpoint& destination) const {
         const int size = sendto(handle, reinterpret_cast<const char*>(bytes.data()),
                                 static_cast<int>(bytes.size()), 0,
-                                reinterpret_cast<const sockaddr*>(&destination),
-                                sizeof(destination));
+                                destination.address(), destination.size);
         if (size == SOCKET_ERROR) {
             const int error = WSAGetLastError();
             if (error != WSAEWOULDBLOCK && error != WSAENOBUFS &&
@@ -86,127 +102,164 @@ struct UdpSocket {
     }
 };
 
-sockaddr_in endpoint(const char* ip, std::uint16_t port) {
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    if (inet_pton(AF_INET, ip, &address.sin_addr) != 1)
-        throw std::runtime_error("Expected an IPv4 address");
+Endpoint endpoint(const char* ip, std::uint16_t port) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+    addrinfo* result = nullptr;
+    const auto service = std::to_string(port);
+    if (getaddrinfo(ip, service.c_str(), &hints, &result) != 0)
+        throw std::runtime_error("Expected an IPv4 or IPv6 address");
+    Endpoint address;
+    address.size = static_cast<int>(result->ai_addrlen);
+    std::memcpy(&address.storage, result->ai_addr, address.size);
+    freeaddrinfo(result);
     return address;
 }
 
-bool same_endpoint(const sockaddr_in& a, const sockaddr_in& b) {
-    return a.sin_port == b.sin_port && a.sin_addr.s_addr == b.sin_addr.s_addr;
+bool same_endpoint(const Endpoint& a, const Endpoint& b) {
+    if (a.storage.ss_family != b.storage.ss_family)
+        return false;
+    if (a.storage.ss_family == AF_INET) {
+        const auto& lhs = *reinterpret_cast<const sockaddr_in*>(a.address());
+        const auto& rhs = *reinterpret_cast<const sockaddr_in*>(b.address());
+        return lhs.sin_port == rhs.sin_port && lhs.sin_addr.s_addr == rhs.sin_addr.s_addr;
+    }
+    const auto& lhs = *reinterpret_cast<const sockaddr_in6*>(a.address());
+    const auto& rhs = *reinterpret_cast<const sockaddr_in6*>(b.address());
+    return lhs.sin6_port == rhs.sin6_port && lhs.sin6_scope_id == rhs.sin6_scope_id &&
+           std::memcmp(&lhs.sin6_addr, &rhs.sin6_addr, sizeof(lhs.sin6_addr)) == 0;
 }
 
 struct Peer {
-    sockaddr_in address;
+    Endpoint address;
     apexnet::Player player;
-    apexnet::Input input;
+    double x = 400;
+    double y = 300;
+    std::uint8_t direction = 0;
     Clock::time_point last_input;
-    std::optional<std::uint32_t> last_reliable{};
-
-    void accept(const UdpSocket& socket, apexnet::Reliable message) {
-        if (message.id.player != player.id)
-            return;
-        if (message.id.sequence == last_reliable.value_or(0) + 1) {
-            player.x = 400;
-            player.y = 300;
-            last_reliable = message.id.sequence;
-        } else if (last_reliable != message.id.sequence) {
-            return;
-        }
-        socket.send(apexnet::encode(message.id), address);
-    }
+    apexnet::Link link{};
+    bool session_confirmed = false;
 };
 
-void run_server(const char* ip, std::uint16_t port) {
-    UdpSocket socket;
+void run_server(const char* ip, std::uint16_t port, unsigned tick_rate) {
     const auto address = endpoint(ip, port);
-    if (bind(socket.handle, reinterpret_cast<const sockaddr*>(&address),
-             sizeof(address)) == SOCKET_ERROR)
-        socket_error("bind");
+    UdpSocket socket(address.storage.ss_family);
+    if (std::string_view(ip) == "::") {
+        const DWORD ipv6_only = 0;
+        if (setsockopt(socket.handle, IPPROTO_IPV6, IPV6_V6ONLY,
+                       reinterpret_cast<const char*>(&ipv6_only), sizeof(ipv6_only)) == SOCKET_ERROR)
+            socket_error("setsockopt IPV6_V6ONLY");
+    }
+    socket.bind_to(address);
     socket.nonblocking();
-    std::cout << "ApexNet server listening on " << ip << ':' << port << std::endl;
+    std::cout << "ApexNet server listening on [" << ip << "]:" << port
+              << " at " << tick_rate << " Hz" << std::endl;
 
+    const auto interval = std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(1.0 / tick_rate));
     std::vector<Peer> peers;
-    std::uint32_t next_id = 1;
+    std::uint32_t next_id = std::random_device{}();
     std::uint32_t tick = 0;
+    auto next_tick = Clock::now();
     for (;;) {
         const auto now = Clock::now();
         peers.erase(std::remove_if(peers.begin(), peers.end(), [&](const Peer& peer) {
-            return now - peer.last_input >= idle_timeout;
+            return peer.link.failed() || now - peer.last_input >= idle_timeout;
         }), peers.end());
 
         for (int i = 0; i < 256; ++i) {
-            sockaddr_in source{};
+            Endpoint source;
             const auto bytes = socket.receive(source);
             if (!bytes)
                 break;
+            auto packet = apexnet::decode_datagram(*bytes);
+            if (!packet)
+                continue;
             auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer& existing) {
                 return same_endpoint(existing.address, source);
             });
-            if (const auto message = apexnet::decode_reliable(*bytes)) {
-                if (peer != peers.end())
-                    peer->accept(socket, *message);
+            const bool initial_input = packet->session == 0 && packet->channel == state_channel &&
+                packet->flags == 1 && packet->count == 1 && apexnet::decode_input(packet->payload);
+            if (peer == peers.end()) {
+                if (!initial_input || peers.size() >= apexnet::max_players)
+                    continue;
+                if (++next_id == 0)
+                    ++next_id;
+                peers.push_back({source, {next_id, 400, 300}, 400, 300, 0, now});
+                peer = std::prev(peers.end());
+            }
+            if (packet->session == peer->player.id) {
+                peer->session_confirmed = true;
+            } else if (!initial_input || peer->session_confirmed) {
                 continue;
             }
-            const auto input = apexnet::decode_input(*bytes);
-            if (!input)
-                continue;
-            if (peer == peers.end()) {
-                if (peers.size() < apexnet::max_players) {
-                    peers.push_back({source, {next_id++, 400, 300}, *input, now});
-                    std::cout << "Player " << peers.back().player.id << " joined" << std::endl;
+            for (auto& message : peer->link.receive(std::move(*packet))) {
+                if (message.channel == state_channel) {
+                    if (const auto input = apexnet::decode_input(message.payload)) {
+                        peer->direction = input->direction;
+                        peer->last_input = now;
+                    }
+                } else if (message.channel == reset_channel && message.payload == apexnet::Bytes{1}) {
+                    peer->x = 400;
+                    peer->y = 300;
+                    peer->link.queue(reset_channel, {1});
+                } else if (message.channel == test_channel && message.payload.size() == 2500) {
+                    peer->link.queue(test_channel, std::move(message.payload));
                 }
-            } else if (apexnet::newer(input->sequence, peer->input.sequence)) {
-                peer->input = *input;
-                peer->last_input = now;
             }
         }
 
-        apexnet::Snapshot snapshot{++tick, 0, {}};
-        for (auto& peer : peers) {
-            const unsigned direction = now - peer.last_input < 250ms ? peer.input.direction : 0;
-            const int dx = ((direction & 2) != 0) - ((direction & 1) != 0);
-            const int dy = ((direction & 8) != 0) - ((direction & 4) != 0);
-            const int speed = dx && dy ? 4 : 6;
-            peer.player.x = static_cast<std::uint16_t>(std::clamp(peer.player.x + dx * speed, 0, 799));
-            peer.player.y = static_cast<std::uint16_t>(std::clamp(peer.player.y + dy * speed, 0, 599));
-            snapshot.players.push_back(peer.player);
+        if (now >= next_tick) {
+            apexnet::Snapshot snapshot{++tick, 0, {}};
+            for (auto& peer : peers) {
+                const unsigned direction = now - peer.last_input < 250ms ? peer.direction : 0;
+                const int dx = ((direction & 2) != 0) - ((direction & 1) != 0);
+                const int dy = ((direction & 8) != 0) - ((direction & 4) != 0);
+                const double speed = (dx && dy ? 80.0 : 120.0) / tick_rate;
+                peer.x = std::clamp(peer.x + dx * speed, 0.0, 799.0);
+                peer.y = std::clamp(peer.y + dy * speed, 0.0, 599.0);
+                peer.player.x = static_cast<std::uint16_t>(peer.x);
+                peer.player.y = static_cast<std::uint16_t>(peer.y);
+                snapshot.players.push_back(peer.player);
+            }
+            for (auto& peer : peers) {
+                snapshot.recipient = peer.player.id;
+                peer.link.queue(state_channel, apexnet::encode(snapshot));
+            }
+            next_tick += interval;
+            if (next_tick <= now)
+                next_tick = now + interval;
         }
-        for (const auto& peer : peers) {
-            snapshot.recipient = peer.player.id;
-            socket.send(apexnet::encode(snapshot), peer.address);
-        }
-        std::this_thread::sleep_until(now + tick_interval);
+        for (auto& peer : peers)
+            peer.link.flush(now, peer.player.id, [&](const auto& bytes) { socket.send(bytes, peer.address); });
+        std::this_thread::sleep_until(std::min(next_tick, now + 5ms));
     }
 }
 
-void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint8_t direction) {
-    UdpSocket socket;
+void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint8_t direction,
+                bool exercise_reliable) {
+    const auto server = endpoint(ip, port);
+    const auto family = server.storage.ss_family;
+    UdpSocket socket(family);
+    socket.bind_to(endpoint(family == AF_INET ? "0.0.0.0" : "::", 0));
     socket.nonblocking();
-    auto server = endpoint(ip, port);
-    // Bind before the first receive, including on Winsock implementations that
-    // require an explicit bind for an unconnected socket.
-    auto local = endpoint("0.0.0.0", 0);
-    if (bind(socket.handle, reinterpret_cast<const sockaddr*>(&local),
-             sizeof(local)) == SOCKET_ERROR)
-        socket_error("bind");
 
     if (duration == 0)
-        std::cout << "WASD sets direction, Space stops, R resets to spawn, Q quits." << std::endl;
+        std::cout << "WASD moves, Space stops, R resets, U sends a fragmented test, Q quits." << std::endl;
     auto last_snapshot = Clock::now();
+    auto next_input = last_snapshot;
     auto next_print = last_snapshot;
     const auto deadline = last_snapshot + std::chrono::seconds(duration);
-    std::optional<std::uint32_t> previous_tick;
-    std::optional<std::uint32_t> player_id;
-    std::uint32_t reliable_sequence = 1;
-    unsigned queued_resets = 0;
-    auto next_retry = last_snapshot;
-    auto first_attempt = last_snapshot;
-    bool awaiting_ack = false;
+    std::uint32_t session = 0;
     std::uint32_t sequence = 0;
+    bool reset_sent = false;
+    bool echo_sent = false;
+    bool reset_confirmed = false;
+    bool echo_confirmed = false;
+    const apexnet::Bytes echo(2500, 42);
+    apexnet::Link link;
     while (duration == 0 || Clock::now() < deadline) {
         const auto now = Clock::now();
         if (duration == 0) {
@@ -218,77 +271,85 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 case 's': direction = 8; break;
                 case ' ': direction = 0; break;
                 case 'r':
-                    if (queued_resets < 32) {
-                        ++queued_resets;
+                    if (session == 0)
+                        std::cout << "Waiting for the server." << std::endl;
+                    else if (link.queue(reset_channel, {1}))
                         direction = 0;
-                    } else {
+                    else
                         std::cout << "Reset queue is full." << std::endl;
-                    }
+                    break;
+                case 'u':
+                    if (session == 0)
+                        std::cout << "Waiting for the server." << std::endl;
+                    else if (!link.queue(test_channel, echo))
+                        std::cout << "Test queue is full." << std::endl;
                     break;
                 case 'q': return;
                 }
             }
         }
-        socket.send(apexnet::encode(apexnet::Input{++sequence, direction}), server);
-        if (player_id && queued_resets > 0 && now >= next_retry) {
-            if (!awaiting_ack) {
-                first_attempt = now;
-                awaiting_ack = true;
-            }
-            socket.send(apexnet::encode(apexnet::Reliable{
-                {*player_id, reliable_sequence}, apexnet::Action::reset_spawn}), server);
-            next_retry = now + retry_interval;
+        if (now >= next_input) {
+            link.queue(state_channel, apexnet::encode(apexnet::Input{++sequence, direction}));
+            next_input = now + client_interval;
         }
         for (int i = 0; i < 256; ++i) {
-            sockaddr_in source{};
+            Endpoint source;
             const auto bytes = socket.receive(source);
             if (!bytes)
                 break;
             if (!same_endpoint(server, source))
                 continue;
-            if (const auto ack = apexnet::decode_ack(*bytes)) {
-                if (awaiting_ack && player_id == ack->player && reliable_sequence == ack->sequence) {
-                    ++reliable_sequence;
-                    --queued_resets;
-                    awaiting_ack = false;
-                    next_retry = now;
-                    std::cout << "Reset acknowledged." << std::endl;
-                }
+            auto packet = apexnet::decode_datagram(*bytes);
+            if (!packet || packet->session == 0 || (session != 0 && packet->session != session))
                 continue;
+            if (session == 0) {
+                if (packet->channel != state_channel || packet->flags != 1 || packet->count != 1)
+                    continue;
+                const auto snapshot = apexnet::decode_snapshot(packet->payload);
+                if (!snapshot || snapshot->recipient != packet->session)
+                    continue;
+                session = packet->session;
             }
-            const auto snapshot = apexnet::decode_snapshot(*bytes);
-            if (!snapshot || (previous_tick && !apexnet::newer(snapshot->tick, *previous_tick)))
-                continue;
-            previous_tick = snapshot->tick;
-            last_snapshot = now;
-            if (player_id && *player_id != snapshot->recipient) {
-                if (awaiting_ack) {
-                    --queued_resets;
-                    std::cout << "Player session changed. Reset delivery is unconfirmed." << std::endl;
+            for (auto& message : link.receive(std::move(*packet))) {
+                if (message.channel == reset_channel && message.payload == apexnet::Bytes{1}) {
+                    reset_confirmed = true;
+                    std::cout << "Ordered reset confirmed." << std::endl;
+                } else if (message.channel == test_channel && message.payload == echo) {
+                    echo_confirmed = true;
+                    std::cout << "Unordered fragmented echo confirmed." << std::endl;
+                } else if (message.channel == state_channel) {
+                    if (const auto snapshot = apexnet::decode_snapshot(message.payload)) {
+                        last_snapshot = now;
+                        if (now >= next_print) {
+                            std::cout << "Tick " << snapshot->tick << " | " << snapshot->players.size()
+                                      << " player(s)";
+                            for (const auto& player : snapshot->players)
+                                std::cout << " | " << player.id << (player.id == session ? "*" : "")
+                                          << " (" << player.x << ", " << player.y << ')';
+                            std::cout << std::endl;
+                            next_print = now + 250ms;
+                        }
+                    }
                 }
-                awaiting_ack = false;
-                reliable_sequence = 1;
-                next_retry = now;
-            }
-            player_id = snapshot->recipient;
-            if (now >= next_print) {
-                std::cout << "Tick " << snapshot->tick << " | " << snapshot->players.size()
-                          << " player(s)";
-                for (const auto& player : snapshot->players)
-                    std::cout << " | " << player.id << (player.id == snapshot->recipient ? "*" : "")
-                              << " (" << player.x << ", " << player.y << ')';
-                std::cout << std::endl;
-                next_print = now + 250ms;
             }
         }
-        if (awaiting_ack && now - first_attempt >= idle_timeout)
-            throw std::runtime_error("Reset delivery could not be confirmed within five seconds");
+        if (session != 0) {
+            if (exercise_reliable && !reset_sent)
+                reset_sent = link.queue(reset_channel, {1});
+            if (exercise_reliable && !echo_sent)
+                echo_sent = link.queue(test_channel, echo);
+        }
+        link.flush(now, session, [&](const auto& bytes) { socket.send(bytes, server); });
+        if (link.failed())
+            throw std::runtime_error("Reliable packet delivery could not be confirmed within five seconds");
         if (now - last_snapshot >= idle_timeout)
             throw std::runtime_error("No snapshots received for five seconds");
-        std::this_thread::sleep_until(now + tick_interval);
+        std::this_thread::sleep_until(now + 5ms);
     }
-    if (!previous_tick)
+    if (session == 0)
         throw std::runtime_error("No snapshot received before the client ended");
+    if (exercise_reliable && !(reset_confirmed && echo_confirmed))
+        throw std::runtime_error("Reliable demo did not receive both confirmations");
 }
 
 unsigned number(std::string_view value, unsigned min, unsigned max) {
@@ -305,19 +366,22 @@ unsigned number(std::string_view value, unsigned min, unsigned max) {
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
-        if (mode == "server" && argc <= 4) {
+        if (mode == "server" && argc <= 5) {
             Winsock winsock;
             const auto port = static_cast<std::uint16_t>(argc > 2 ? number(argv[2], 1, 65535) : 45000);
-            run_server(argc > 3 ? argv[3] : "127.0.0.1", port);
-        } else if (mode == "client" && argc <= 6) {
+            const unsigned rate = argc > 4 ? number(argv[4], 1, 120) : 20;
+            run_server(argc > 3 ? argv[3] : "127.0.0.1", port, rate);
+        } else if (mode == "client" && argc <= 7) {
             Winsock winsock;
             const auto port = static_cast<std::uint16_t>(argc > 3 ? number(argv[3], 1, 65535) : 45000);
             const unsigned duration = argc > 4 ? number(argv[4], 1, 86400) : 0;
             const auto direction = static_cast<std::uint8_t>(argc > 5 ? number(argv[5], 0, 15) : 0);
-            run_client(argc > 2 ? argv[2] : "127.0.0.1", port, duration, direction);
+            if (argc > 6 && std::string_view(argv[6]) != "verify")
+                throw std::runtime_error("Expected verify as the final argument");
+            run_client(argc > 2 ? argv[2] : "127.0.0.1", port, duration, direction, argc > 6);
         } else {
-            std::cout << "apexnet server [port] [bind-ipv4]\n"
-                      << "apexnet client [server-ipv4] [port] [duration-seconds] [direction-mask]\n";
+            std::cout << "apexnet server [port] [bind-ip] [tick-hz]\n"
+                      << "apexnet client [server-ip] [port] [duration-seconds] [direction-mask] [verify]\n";
             return argc == 1 ? 0 : 1;
         }
     } catch (const std::exception& error) {
