@@ -1,6 +1,6 @@
 #pragma once
 
-#include "apexnet.hpp"
+#include "connection.hpp"
 
 #include <array>
 #include <chrono>
@@ -37,7 +37,7 @@ struct Datagram {
 
 inline std::optional<Datagram> decode_datagram(const Bytes& bytes) {
     if (bytes.size() < 26 || bytes.size() > datagram_limit ||
-        bytes[0] != 'A' || bytes[1] != 'N' || bytes[2] != 2 ||
+        bytes[0] != 'A' || bytes[1] != 'N' || bytes[2] != transport_version ||
         bytes[3] >= default_channels.size() || bytes[8] < 1 || bytes[8] > 3)
         return std::nullopt;
     // The high nibble stores count minus one and the low nibble stores index.
@@ -257,7 +257,7 @@ private:
     static void transmit(std::uint8_t channel, std::uint32_t session, Channel& state,
                          const Pending* packet, const Send& send) {
         const bool ack = state.ack_due;
-        Bytes bytes{'A', 'N', 2, channel};
+        Bytes bytes{'A', 'N', transport_version, channel};
         append(bytes, session, 4);
         bytes.push_back(static_cast<std::uint8_t>((packet ? 1 : 0) | (ack ? 2 : 0)));
         append(bytes, packet ? packet->sequence : 0, 4);

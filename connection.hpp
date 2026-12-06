@@ -1,0 +1,61 @@
+#pragma once
+
+#include "apexnet.hpp"
+
+namespace apexnet {
+
+inline constexpr std::uint8_t control_version = 1;
+inline constexpr std::uint8_t transport_version = 2;
+
+enum class ControlKind : std::uint8_t {
+    hello = 1, welcome, ping, pong, disconnect, disconnected, incompatible, full,
+    discover, offer
+};
+
+struct Control {
+    ControlKind kind;
+    std::uint64_t nonce;
+    std::uint32_t session = 0;
+    std::uint8_t minimum = transport_version;
+    std::uint8_t maximum = transport_version;
+    std::uint16_t players = 0;
+    std::uint16_t capacity = 0;
+    std::uint16_t tick_rate = 0;
+    std::uint32_t probe = 0;
+};
+
+inline bool compatible(const Control& control) {
+    return control.minimum <= transport_version && transport_version <= control.maximum;
+}
+
+inline Bytes encode(const Control& control) {
+    Bytes bytes{'A', 'C', control_version, static_cast<std::uint8_t>(control.kind)};
+    append(bytes, static_cast<std::uint32_t>(control.nonce >> 32), 4);
+    append(bytes, static_cast<std::uint32_t>(control.nonce), 4);
+    append(bytes, control.session, 4);
+    bytes.push_back(control.minimum);
+    bytes.push_back(control.maximum);
+    append(bytes, control.players, 2);
+    append(bytes, control.capacity, 2);
+    append(bytes, control.tick_rate, 2);
+    append(bytes, control.probe, 4);
+    return bytes;
+}
+
+inline std::optional<Control> decode_control(const Bytes& bytes) {
+    if (bytes.size() != 28 || bytes[0] != 'A' || bytes[1] != 'C' ||
+        bytes[2] != control_version || bytes[3] < 1 ||
+        bytes[3] > static_cast<std::uint8_t>(ControlKind::offer) ||
+        bytes[16] == 0 || bytes[16] > bytes[17])
+        return std::nullopt;
+    const auto nonce = (static_cast<std::uint64_t>(read(bytes, 4, 4)) << 32) |
+                       read(bytes, 8, 4);
+    if (nonce == 0)
+        return std::nullopt;
+    return Control{static_cast<ControlKind>(bytes[3]), nonce, read(bytes, 12, 4),
+                   bytes[16], bytes[17], static_cast<std::uint16_t>(read(bytes, 18, 2)),
+                   static_cast<std::uint16_t>(read(bytes, 20, 2)),
+                   static_cast<std::uint16_t>(read(bytes, 22, 2)), read(bytes, 24, 4)};
+}
+
+} // namespace apexnet

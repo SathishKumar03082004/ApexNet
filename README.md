@@ -1,8 +1,8 @@
 # ApexNet
 
 ApexNet v2 is a C++17 UDP transport and authoritative 2D movement demo for
-Windows. It supports IPv4, IPv6, and dual-stack servers. The v2 transport
-envelope changes the wire format. Use v2 on both ends of a connection.
+Windows. It supports IPv4, IPv6, and dual-stack servers. The transport uses
+wire version 2. Both ends also need the connection handshake described below.
 
 ## Build and run
 
@@ -12,7 +12,7 @@ With MinGW GCC and CMake on Windows, run the following in PowerShell.
 cmake -S . -B build -G "MinGW Makefiles"
 cmake --build build
 ctest --test-dir build --output-on-failure
-.\build\apexnet.exe server 45000 127.0.0.1 20
+.\build\apexnet.exe server 45000 127.0.0.1 20 32
 ```
 
 In a second window, run the client.
@@ -28,12 +28,50 @@ to see both players. For an automated check, run
 `apexnet client 127.0.0.1 45000 3 2 verify`. It sends both reliable demo
 messages and checks for both replies.
 
-The server defaults to 127.0.0.1, port 45000, and 20 Hz. Set the tick rate from
-1 to 120 Hz with the final server argument. Bind to `::1` for IPv6 loopback,
-or to `::` for a dual-stack listener on all interfaces. Clients take a numeric
-IP address. The default server can host up to 32 players. Run the demo on
+The server defaults to 127.0.0.1, port 45000, 20 Hz, and 32 players. The fourth
+argument after `server` sets capacity from 1 to 255, and the third sets the tick
+rate from 1 to 120 Hz. Bind to `::1` for IPv6 loopback or `::` for a dual-stack
+listener on all interfaces. Clients take a numeric IP address. Run the demo on
 loopback or on a trusted LAN because the session ID supplies routing context
 and the protocol has no authentication or encryption.
+
+## LAN discovery
+
+For discovery from another machine on the same IPv4 LAN, start the server on
+`0.0.0.0` and run discovery on the client machine.
+
+```powershell
+.\build\apexnet.exe server 45000 0.0.0.0 30 64
+.\build\apexnet.exe discover 45000
+```
+
+Discovery broadcasts on the selected UDP port and also queries IPv4 loopback
+for local development. Each result shows the address, player count, capacity,
+tick rate, and protocol compatibility. To query a known address over either
+IP family, pass it after the port, as in `apexnet discover 45000 ::1`.
+Broadcast discovery depends on local firewall and network broadcast rules.
+
+## Connection lifecycle
+
+1. The client sends a hello with a fresh 64-bit attempt nonce and its supported
+   transport version range. It retries every 300 ms while waiting.
+2. The server checks for a shared version and reserves a player slot. It
+   replies with a welcome and a nonzero 32-bit session ID. Retrying the same
+   hello returns the same ID. IDs are unique within a running server process.
+3. The first ping and matching pong confirm the session. Game datagrams carry
+   the assigned session ID and are accepted only from the associated endpoint.
+4. Heartbeats run every second. The server expires pending or active sessions
+   after five seconds without a new heartbeat. The client starts a fresh
+   handshake after a heartbeat or reliable delivery timeout. Reconnection
+   creates a fresh player and transport state, so pending actions from the
+   previous session can remain unconfirmed.
+5. Pressing Q or reaching the scripted client's duration sends a disconnect.
+   The server releases the slot immediately on receipt and replies. The
+   client retries if the reply is lost. Heartbeat expiry covers abrupt exits.
+
+Both endpoints currently implement transport version 2. The hello carries a
+version range, and the server explicitly rejects ranges that exclude v2.
+Older ApexNet builds that sent input before a handshake need to be upgraded.
 
 ## Delivery and channels
 
@@ -86,7 +124,23 @@ All multi-byte integers are unsigned and big-endian.
 | 26 | 0–1,174 | Fragment payload |
 
 An ACK-only datagram has no payload and consumes no packet sequence.
-The demo starts with session zero on inputs until a snapshot supplies a nonzero
-session ID. Movement and snapshots retain their application payload encoding in
+Movement and snapshots retain their application payload encoding in
 `apexnet.hpp`. The reset payload is byte `1`, and the unordered echo carries its
 bytes unchanged.
+
+### Connection control datagrams
+
+The fixed 28-byte control frame starts with ASCII `AC`, control version `1`,
+and a type byte. It then carries the attempt or discovery nonce (8 bytes),
+session ID (4), minimum and maximum transport versions (1 each), active
+players, capacity, and tick rate (2 each), and heartbeat probe number (4).
+Integers are big-endian. Discovery offers fill the player, capacity, and tick
+fields. Pong echoes the ping probe number.
+
+| Type | Meaning |
+| --- | --- |
+| 1, 2 | Hello, welcome |
+| 3, 4 | Ping, pong |
+| 5, 6 | Disconnect, disconnected |
+| 7, 8 | Incompatible version, server full |
+| 9, 10 | Discover, offer |

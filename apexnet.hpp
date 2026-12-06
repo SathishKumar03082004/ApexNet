@@ -7,7 +7,7 @@
 namespace apexnet {
 
 using Bytes = std::vector<std::uint8_t>;
-constexpr std::size_t max_players = 32;
+constexpr std::size_t max_players = 255;
 constexpr std::uint8_t version = 1;
 enum class Kind : std::uint8_t { input = 1, snapshot = 2 };
 

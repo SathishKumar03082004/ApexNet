@@ -109,11 +109,35 @@ void check_unreliable_fragments() {
     check(drain(sender, now + 200ms).empty(), "unreliable snapshot retransmitted");
 }
 
+void check_control_frames() {
+    const Control offer{ControlKind::offer, 0xfedcba9876543210ULL, 0, 1, 3, 35, 255, 60, 9};
+    auto bytes = encode(offer);
+    const auto decoded = decode_control(bytes);
+    check(decoded && decoded->kind == offer.kind && decoded->nonce == offer.nonce &&
+          decoded->players == 35 && decoded->capacity == 255 && decoded->tick_rate == 60 &&
+          decoded->probe == 9 && compatible(*decoded), "control frame round trip failed");
+
+    bytes[16] = 3;
+    check(!compatible(decode_control(bytes).value()), "unsupported version range accepted");
+    bytes[16] = 4;
+    check(!decode_control(bytes), "inverted version range accepted");
+    bytes.pop_back();
+    check(!decode_control(bytes), "truncated control frame accepted");
+
+    Snapshot snapshot{1, 1, {}};
+    for (std::uint32_t id = 1; id <= max_players; ++id)
+        snapshot.players.push_back({id, 400, 300});
+    const auto decoded_snapshot = decode_snapshot(encode(snapshot));
+    check(decoded_snapshot && decoded_snapshot->players.size() == max_players,
+          "maximum-capacity snapshot failed to round trip");
+}
+
 int main() {
     try {
         check_modes_and_retries();
         check_window_and_limits();
         check_unreliable_fragments();
+        check_control_frames();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
