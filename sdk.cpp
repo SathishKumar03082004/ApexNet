@@ -5,6 +5,8 @@
 #include "pacing.hpp"
 #include "replication.hpp"
 #include "simulation.hpp"
+#include "custom_packets.hpp"
+#include "sdk_errors.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,8 +19,7 @@ using namespace apexnet;
 using Clock = Link::Clock;
 
 
-thread_local char error_text[256]{};
-void error(const char* message) { std::snprintf(error_text, sizeof(error_text), "%s", message); }
+using apexnet::sdk::error;
 
 std::uint64_t attempt_nonce() {
     const auto bytes = random_secret();
@@ -48,7 +49,20 @@ struct apexnet_client {
     }
     void send_control(const Control& control) { send(crypto->seal(encode(control))); }
 
+    void emit(int type, std::uint8_t channel = 0, std::uint16_t custom_type = 0,
+              const std::uint8_t* data = nullptr, std::size_t size = 0) const {
+        if (callback) {
+            const apexnet_event event{type, player, world.latest() ? world.latest()->tick : 0,
+                                      custom_type, channel, data, size};
+            callback(&event, userdata);
+        }
+    }
+
     void restart(Clock::time_point now) {
+        const auto old_status = status;
+        status = player ? APEXNET_RECONNECTING : APEXNET_CONNECTING;
+        if (old_status == APEXNET_CONNECTED)
+            emit(APEXNET_EVENT_DISCONNECTED);
         nonce = attempt_nonce();
         session = probe = 0;
         context.clear();
@@ -63,7 +77,6 @@ struct apexnet_client {
         world = WorldSubscriber{};
         prediction = Prediction{};
         messages.clear();
-        status = player ? APEXNET_RECONNECTING : APEXNET_CONNECTING;
     }
 
     void process_control(const Control& control, Clock::time_point now) {
@@ -73,6 +86,7 @@ struct apexnet_client {
             if (control.kind == ControlKind::disconnected && control.session == session) {
                 status = APEXNET_CLOSED;
                 session = 0;
+                emit(APEXNET_EVENT_DISCONNECTED);
             }
             return;
         }
@@ -89,10 +103,15 @@ struct apexnet_client {
         if (control.kind == ControlKind::pong && session && control.session == session) {
             const auto sent = probes.find(control.probe);
             if (sent != probes.end() && (!latest_probe || newer(control.probe, *latest_probe))) {
+                const bool was_connected = status == APEXNET_CONNECTED;
                 latest_probe = control.probe;
                 last_pong = now;
                 probes.erase(sent);
                 status = APEXNET_CONNECTED;
+                if (!was_connected) {
+                    emit(last_connected_player == player ? APEXNET_EVENT_RECONNECTED : APEXNET_EVENT_CONNECTED);
+                    last_connected_player = player;
+                }
             }
         }
     }
@@ -141,12 +160,20 @@ struct apexnet_client {
                             const auto& self = state.entities.at(player);
                             if (self.x <= 799000 && self.y <= 599000)
                                 prediction.reconcile(state.tick, {self.id, self.x, self.y}, tick_rate);
+                            emit(APEXNET_EVENT_SNAPSHOT);
                         }
                     } else if (message.channel == 3) {
                         if (message.payload.size() >= 18 && message.payload[0] == 'L' &&
                             message.payload[17] <= 3)
                             may_play = read(message.payload, 1, 4) != 0 && !(message.payload[17] & 1);
+                    } else if (message.channel == custom_channel) {
+                        const auto packet = decode_custom(message.payload);
+                        if (packet && custom.accepts(packet->type, packet->payload.size()))
+                            emit(APEXNET_EVENT_PACKET, message.channel, packet->type,
+                                 packet->payload.data(), packet->payload.size());
                     } else {
+                        emit(APEXNET_EVENT_MESSAGE, message.channel, 0,
+                             message.payload.data(), message.payload.size());
                         if (messages.size() >= 128)
                             messages.pop_front();
                         messages.push_back(std::move(message));
@@ -165,6 +192,7 @@ struct apexnet_client {
             if (now >= close_at) {
                 status = APEXNET_CLOSED;
                 session = 0;
+                emit(APEXNET_EVENT_DISCONNECTED);
             } else if (now >= next_control) {
                 send_control({ControlKind::disconnect, nonce, session});
                 next_control = now + 100ms;
@@ -219,13 +247,18 @@ struct apexnet_client {
     Secret credential;
     std::uint64_t nonce = attempt_nonce(), recovery = 0;
     std::uint32_t session = 0, player = 0, probe = 0, request = 0;
+    std::uint32_t last_connected_player = 0;
     unsigned tick_rate = 20;
     std::uint8_t direction = 0;
     bool may_play = false;
+    bool pumping = false;
+    apexnet_event_callback callback = nullptr;
+    void* userdata = nullptr;
     int status = APEXNET_CONNECTING;
     Bytes context, proof;
     std::optional<SecureChannel> crypto;
     Link link;
+    PacketRegistry custom;
     PacketPacer pace;
     WorldSubscriber world;
     Prediction prediction;
@@ -239,7 +272,7 @@ struct apexnet_client {
 extern "C" {
 std::uint32_t apexnet_abi_version(void) { return 1; }
 std::uint32_t apexnet_wire_version(void) { return apexnet::transport_version; }
-const char* apexnet_last_error(void) { return error_text; }
+const char* apexnet_last_error(void) { return apexnet::sdk::error_text; }
 
 apexnet_client* apexnet_client_create(const char* address, std::uint16_t port,
                                      const char* account, const char* key_hex) {
@@ -251,16 +284,33 @@ apexnet_client* apexnet_client_create(const char* address, std::uint16_t port,
     } catch (const std::exception& ex) { error(ex.what()); return nullptr; }
 }
 
-void apexnet_client_destroy(apexnet_client* client) { delete client; }
+void apexnet_client_destroy(apexnet_client* client) {
+    if (client && !client->pumping)
+        delete client;
+}
 
 int apexnet_client_pump(apexnet_client* client) {
-    if (!client)
+    if (!client || client->pumping)
         return APEXNET_FAILED;
-    try { return client->pump(); }
+    client->pumping = true;
+    try {
+        const int status = client->pump();
+        client->pumping = false;
+        return status;
+    }
     catch (const std::exception& ex) {
         error(ex.what());
-        return client->status = APEXNET_FAILED;
+    } catch (...) {
+        error("ApexNet client callback failed");
     }
+    client->status = APEXNET_FAILED;
+    try {
+        const auto* message = apexnet_last_error();
+        client->emit(APEXNET_EVENT_ERROR, 0, 0, reinterpret_cast<const std::uint8_t*>(message),
+                     std::strlen(message));
+    } catch (...) {}
+    client->pumping = false;
+    return APEXNET_FAILED;
 }
 
 void apexnet_client_disconnect(apexnet_client* client) {
@@ -357,5 +407,30 @@ int apexnet_client_receive(apexnet_client* client, std::uint8_t* channel,
     std::copy(message.payload.begin(), message.payload.end(), data);
     client->messages.pop_front();
     return 1;
+}
+
+void apexnet_client_set_callback(apexnet_client* client, apexnet_event_callback callback, void* userdata) {
+    if (client) {
+        client->callback = callback;
+        client->userdata = userdata;
+    }
+}
+
+int apexnet_client_register_packet(apexnet_client* client, std::uint16_t type, std::size_t maximum) {
+    try { return client && client->custom.register_type(type, maximum); }
+    catch (const std::exception& ex) { error(ex.what()); return 0; }
+}
+
+int apexnet_client_send_packet(apexnet_client* client, std::uint16_t type,
+                               const std::uint8_t* data, std::size_t size) {
+    if (!client || client->status != APEXNET_CONNECTED || (size && !data) ||
+        !client->custom.accepts(type, size))
+        return 0;
+    try {
+        Bytes payload;
+        if (size)
+            payload.assign(data, data + size);
+        return client->link.queue(custom_channel, encode_custom(type, payload));
+    } catch (const std::exception& ex) { error(ex.what()); return 0; }
 }
 }

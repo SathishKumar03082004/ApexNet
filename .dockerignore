@@ -1,0 +1,15 @@
+.git
+.github
+build
+out
+*.exe
+*.dll
+*.a
+*.so
+*.dylib
+*.csv
+*.apxcap
+*.log
+.env
+.env.*
+**/__pycache__

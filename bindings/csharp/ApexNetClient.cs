@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 namespace ApexNet
 {
     public enum Status { Failed = -1, Connecting, Connected, Reconnecting, Closing, Closed }
+    public enum EventType { Started = 1, Connected, Reconnected, Disconnected, Snapshot, Message, Packet, Error, Stopped }
     [Flags] public enum Direction : byte { None = 0, Left = 1, Right = 2, Up = 4, Down = 8 }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -20,6 +21,15 @@ namespace ApexNet
         public double RttMs, JitterMs, SendTargetBytesPerSecond;
     }
 
+    public sealed class NetworkEvent
+    {
+        public EventType Type;
+        public uint Peer, Tick;
+        public ushort PacketType;
+        public byte Channel;
+        public byte[] Data;
+    }
+
     public sealed class Client : IDisposable
     {
 #if APEXNET_IOS_STATIC
@@ -28,6 +38,21 @@ namespace ApexNet
         private const string Library = "apexnet";
 #endif
         private IntPtr handle;
+        private bool pumping;
+        private NativeCallback callback;
+        private Exception callbackError;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeEvent
+        {
+            public EventType Type;
+            public uint Peer, Tick;
+            public ushort PacketType;
+            public byte Channel;
+            public IntPtr Data;
+            public UIntPtr Size;
+        }
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void NativeCallback(ref NativeEvent value, IntPtr user);
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern uint apexnet_abi_version();
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr apexnet_last_error();
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr apexnet_client_create(
@@ -44,6 +69,9 @@ namespace ApexNet
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern int apexnet_client_stats(IntPtr ptr, out Stats stats);
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern uint apexnet_client_rpc(IntPtr ptr, ushort method, uint entity, byte[] arguments, UIntPtr length);
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern int apexnet_client_receive(IntPtr ptr, out byte channel, [Out] byte[] data, UIntPtr capacity, out UIntPtr length);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern void apexnet_client_set_callback(IntPtr ptr, NativeCallback handler, IntPtr user);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern int apexnet_client_register_packet(IntPtr ptr, ushort packetType, UIntPtr capacity);
+        [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] private static extern int apexnet_client_send_packet(IntPtr ptr, ushort packetType, byte[] data, UIntPtr length);
 
         private static string LastError() { return Marshal.PtrToStringAnsi(apexnet_last_error()); }
         private IntPtr Handle
@@ -64,7 +92,17 @@ namespace ApexNet
 
         public Status Pump()
         {
-            Status status = apexnet_client_pump(Handle);
+            if (pumping) throw new InvalidOperationException("Cannot pump ApexNet from a callback");
+            Status status;
+            pumping = true;
+            try { status = apexnet_client_pump(Handle); }
+            finally { pumping = false; }
+            if (callbackError != null)
+            {
+                Exception failure = callbackError;
+                callbackError = null;
+                throw new InvalidOperationException("ApexNet event handler failed", failure);
+            }
             if (status == Status.Failed) throw new InvalidOperationException(LastError());
             return status;
         }
@@ -109,11 +147,42 @@ namespace ApexNet
             return apexnet_client_receive(Handle, out channel, data, length, out length) == 1;
         }
         public void Disconnect() { apexnet_client_disconnect(Handle); }
+        public void SetEventHandler(Action<NetworkEvent> handler)
+        {
+            if (pumping) throw new InvalidOperationException("Cannot replace the ApexNet event handler from a callback");
+            callback = null;
+            if (handler != null)
+            {
+                callback = delegate(ref NativeEvent value, IntPtr unused)
+                {
+                    try
+                    {
+                        var data = new byte[value.Size.ToUInt32()];
+                        if (data.Length > 0) Marshal.Copy(value.Data, data, 0, data.Length);
+                        handler(new NetworkEvent { Type = value.Type, Peer = value.Peer, Tick = value.Tick,
+                            PacketType = value.PacketType, Channel = value.Channel, Data = data });
+                    }
+                    catch (Exception failure) { callbackError = failure; }
+                };
+            }
+            apexnet_client_set_callback(Handle, callback, IntPtr.Zero);
+        }
+        public bool RegisterPacket(ushort type, uint maximum = 1024)
+        {
+            return apexnet_client_register_packet(Handle, type, new UIntPtr(maximum)) != 0;
+        }
+        public bool SendPacket(ushort type, byte[] data)
+        {
+            uint count = data == null ? 0 : (uint)data.Length;
+            return apexnet_client_send_packet(Handle, type, data, new UIntPtr(count)) != 0;
+        }
         public void Dispose()
         {
+            if (pumping) throw new InvalidOperationException("Cannot dispose ApexNet from a callback");
             if (handle == IntPtr.Zero) return;
             apexnet_client_destroy(handle);
             handle = IntPtr.Zero;
+            callback = null;
         }
     }
 }

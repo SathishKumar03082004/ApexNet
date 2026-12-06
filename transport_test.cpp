@@ -6,6 +6,7 @@
 #include "pacing.hpp"
 #include "packet_workers.hpp"
 #include "dashboard.hpp"
+#include <apexnet/serialization.hpp>
 
 #include <iostream>
 #include <stdexcept>
@@ -515,6 +516,39 @@ void check_network_diagnostics() {
           html.find("&lt;local&gt;") != std::string::npos, "dashboard refresh or escaping failed");
 }
 
+struct SerializedFixture {
+    std::int64_t minimum = 0;
+    bool ready = false;
+    std::array<std::uint16_t, 2> values{};
+    std::optional<std::string> note;
+    std::vector<bool> flags;
+};
+
+template<class Archive> void apexnet_fields(Archive& fields, SerializedFixture& fixture) {
+    fields(fixture.minimum, fixture.ready, fixture.values, fixture.note, fixture.flags);
+}
+
+void check_public_serialization() {
+    using namespace apexnet::serialization;
+    const SerializedFixture input{std::numeric_limits<std::int64_t>::min(), true, {0, 65535},
+                                   std::string("a\0b", 3), {true, false, true}};
+    const auto bytes = encode(input);
+    check(bytes && bytes->front() == 0x80, "serializer did not encode big-endian signed data");
+    const auto decoded = decode<SerializedFixture>(*bytes);
+    check(decoded && decoded->minimum == input.minimum && decoded->ready && decoded->values == input.values &&
+          decoded->note == input.note && decoded->flags == input.flags, "public serialization round trip failed");
+    auto malformed = *bytes;
+    malformed[8] = 2;
+    check(!decode<SerializedFixture>(malformed), "noncanonical boolean accepted");
+    malformed = *bytes;
+    malformed.push_back(0);
+    check(!decode<SerializedFixture>(malformed), "trailing serialization bytes accepted");
+    malformed = *bytes;
+    malformed.pop_back();
+    check(!decode<SerializedFixture>(malformed), "truncated serialization frame accepted");
+    check(!encode(std::vector<std::uint8_t>(max_elements + 1)), "oversized collection accepted");
+}
+
 int main() {
     try {
         check_modes_and_retries();
@@ -530,6 +564,7 @@ int main() {
         check_pacing();
         check_compact_snapshots_and_workers();
         check_network_diagnostics();
+        check_public_serialization();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

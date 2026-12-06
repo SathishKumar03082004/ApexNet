@@ -133,6 +133,16 @@ public:
             socket_error("setsockopt");
     }
 
+    std::uint16_t bound_port() const {
+        Endpoint address;
+        if (getsockname(handle_, address.address(), &address.size) != 0)
+            socket_error("getsockname");
+        const auto network_port = address.storage.ss_family == AF_INET
+            ? reinterpret_cast<const sockaddr_in*>(address.address())->sin_port
+            : reinterpret_cast<const sockaddr_in6*>(address.address())->sin6_port;
+        return ntohs(network_port);
+    }
+
     // -1 means no packet is ready; zero represents an empty or oversized packet.
     int receive(std::uint8_t* buffer, std::size_t capacity, Endpoint& source) const {
         source.size = sizeof(source.storage);

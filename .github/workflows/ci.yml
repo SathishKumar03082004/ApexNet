@@ -1,0 +1,104 @@
+name: ApexNet CI and delivery
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Set macOS OpenSSL path
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew list openssl@3 >/dev/null || brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17
+      - name: Build
+        run: cmake --build build --config Release --parallel 3
+      - name: Unit and integration tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Load smoke test
+        if: runner.os == 'Linux'
+        run: ./build/apexnet_load_test 16 10
+      - name: Install SDK
+        run: cmake --install build --config Release --prefix build/sdk-dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApexNet-SDK-${{ matrix.os }}
+          path: build/sdk-dist/
+          if-no-files-found: error
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
+      - name: Build sanitized parser targets
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B build-fuzz \
+            -DAPEXNET_BUILD_DEMO=OFF -DAPEXNET_BUILD_SAMPLES=OFF \
+            -DBUILD_TESTING=OFF -DAPEXNET_FUZZ_LIBFUZZER=ON
+          cmake --build build-fuzz --target apexnet_parser_fuzz apexnet_parser_smoke --parallel 2
+      - name: Seed and fuzz packet parsers
+        run: |
+          ./build-fuzz/apexnet_parser_smoke build-fuzz/corpus
+          ./build-fuzz/apexnet_parser_fuzz build-fuzz/corpus -runs=20000 -max_len=4096
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: parser-fuzz-failures
+          path: |
+            crash-*
+            leak-*
+            timeout-*
+          if-no-files-found: ignore
+
+  container:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the dedicated image
+        run: docker build --tag apexnet:ci .
+      - name: Verify authenticated gameplay in the image
+        shell: bash
+        run: |
+          export APEXNET_KEY="$(openssl rand -hex 32)"
+          docker run --rm -d --name apexnet-ci -e APEXNET_KEY apexnet:ci
+          trap 'docker logs apexnet-ci 2>/dev/null || true; docker stop apexnet-ci >/dev/null 2>&1 || true' EXIT
+          for attempt in 1 2 3; do
+            if docker exec apexnet-ci apexnet client 127.0.0.1 45000 3 0 verify; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Publish version-tagged image
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag apexnet:ci "$image"
+          docker push "$image"

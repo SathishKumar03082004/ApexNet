@@ -21,6 +21,7 @@ extern "C" {
 #endif
 
 typedef struct apexnet_client apexnet_client;
+typedef struct apexnet_server apexnet_server;
 
 enum apexnet_status {
     APEXNET_CONNECTING = 0,
@@ -44,6 +45,36 @@ typedef struct apexnet_stats {
     uint64_t sent_bytes, received_bytes, acknowledged_batches, lost_batches;
     double rtt_ms, jitter_ms, send_target_bytes_per_second;
 } apexnet_stats;
+
+enum apexnet_event_type {
+    APEXNET_EVENT_STARTED = 1, APEXNET_EVENT_CONNECTED, APEXNET_EVENT_RECONNECTED,
+    APEXNET_EVENT_DISCONNECTED, APEXNET_EVENT_SNAPSHOT, APEXNET_EVENT_MESSAGE,
+    APEXNET_EVENT_PACKET, APEXNET_EVENT_ERROR, APEXNET_EVENT_STOPPED
+};
+
+typedef struct apexnet_event {
+    int type;
+    uint32_t peer, tick;
+    uint16_t packet_type;
+    uint8_t channel;
+    const uint8_t* data;
+    size_t size;
+} apexnet_event;
+
+/* The event and data are valid only for the duration of the callback. */
+typedef void (*apexnet_event_callback)(const apexnet_event* event, void* userdata);
+
+enum apexnet_server_status {
+    APEXNET_SERVER_FAILED = -1, APEXNET_SERVER_IDLE = 0, APEXNET_SERVER_STARTING,
+    APEXNET_SERVER_RUNNING, APEXNET_SERVER_STOPPED
+};
+typedef struct apexnet_server_config {
+    const char* bind_address;
+    const char* account;
+    const char* key_hex;
+    uint16_t port, tick_rate, capacity, bandwidth_kib, packet_threads;
+    uint32_t idle_timeout_ms, recovery_window_ms;
+} apexnet_server_config;
 
 APEXNET_API uint32_t apexnet_abi_version(void);
 APEXNET_API uint32_t apexnet_wire_version(void);
@@ -73,6 +104,31 @@ APEXNET_API uint32_t apexnet_client_rpc(apexnet_client* client, uint16_t method,
    1 consumes a message, 0 means none, -1 reports the required buffer size. */
 APEXNET_API int apexnet_client_receive(apexnet_client* client, uint8_t* channel,
                                        uint8_t* data, size_t capacity, size_t* length);
+
+/* Client callbacks run inside pump(). Register packet IDs on both endpoints. */
+APEXNET_API void apexnet_client_set_callback(apexnet_client* client,
+                                             apexnet_event_callback callback, void* userdata);
+APEXNET_API int apexnet_client_register_packet(apexnet_client* client, uint16_t packet_type,
+                                               size_t max_payload);
+APEXNET_API int apexnet_client_send_packet(apexnet_client* client, uint16_t packet_type,
+                                          const uint8_t* data, size_t length);
+
+/* Server configuration is copied; port zero asks the OS for a port. */
+APEXNET_API void apexnet_server_config_init(apexnet_server_config* config);
+APEXNET_API apexnet_server* apexnet_server_create(const apexnet_server_config* config);
+APEXNET_API void apexnet_server_destroy(apexnet_server* server);
+APEXNET_API int apexnet_server_start(apexnet_server* server);
+APEXNET_API void apexnet_server_stop(apexnet_server* server);
+APEXNET_API int apexnet_server_state(const apexnet_server* server);
+APEXNET_API uint16_t apexnet_server_port(const apexnet_server* server);
+APEXNET_API void apexnet_server_set_callback(apexnet_server* server,
+                                             apexnet_event_callback callback, void* userdata);
+/* Dispatches up to limit background events on the calling thread; zero drains one batch. */
+APEXNET_API size_t apexnet_server_poll(apexnet_server* server, size_t limit);
+APEXNET_API int apexnet_server_register_packet(apexnet_server* server, uint16_t packet_type,
+                                               size_t max_payload);
+APEXNET_API int apexnet_server_send_packet(apexnet_server* server, uint32_t peer,
+                                           uint16_t packet_type, const uint8_t* data, size_t length);
 
 #ifdef __cplusplus
 }

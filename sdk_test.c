@@ -20,6 +20,14 @@ int main(int argc, char** argv) {
         apexnet_client_create(NULL, 45000, "player", NULL) != NULL ||
         !*apexnet_last_error())
         return 1;
+    apexnet_server_config config;
+    apexnet_server_config_init(&config);
+    apexnet_server* server = apexnet_server_create(&config);
+    const int server_api = server && apexnet_server_state(server) == APEXNET_SERVER_IDLE &&
+        apexnet_server_register_packet(server, 1, 32);
+    apexnet_server_destroy(server);
+    if (!server_api)
+        return 1;
     if (argc != 3)
         return 0;
     const char* account = getenv("APEXNET_USER");

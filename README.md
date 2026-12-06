@@ -8,6 +8,10 @@ See [the SDK guide](SDK.md) for Windows, Linux, macOS, Android, and iOS builds,
 static and shared distribution, the C API, Python and C# bindings, and Raylib,
 SFML, and Godot integration.
 
+See [the API and automation guide](API.md) for event callbacks, embedded server
+settings, custom packets, serialization, load and fuzz tests, Docker, and the
+Grid Duel and Counter Rush sample games.
+
 ## Build and run
 
 With MinGW GCC and CMake on Windows, run the following in PowerShell.

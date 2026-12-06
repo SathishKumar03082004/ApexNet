@@ -1,12 +1,26 @@
 """ctypes bindings for the ApexNet C API."""
 
 import ctypes as C
+from collections import namedtuple
 import os
 import sys
 
 
 CONNECTING, CONNECTED, RECONNECTING, CLOSING, CLOSED, FAILED = 0, 1, 2, 3, 4, -1
 LEFT, RIGHT, UP, DOWN = 1, 2, 4, 8
+STARTED, PEER_CONNECTED, PEER_RECONNECTED, PEER_DISCONNECTED, SNAPSHOT, MESSAGE, PACKET, ERROR, STOPPED = range(1, 10)
+Event = namedtuple("Event", "type peer tick packet_type channel data")
+
+
+class _NativeEvent(C.Structure):
+    _fields_ = [
+        ("type", C.c_int), ("peer", C.c_uint32), ("tick", C.c_uint32),
+        ("packet_type", C.c_uint16), ("channel", C.c_uint8),
+        ("data", C.POINTER(C.c_uint8)), ("size", C.c_size_t),
+    ]
+
+
+_Callback = C.CFUNCTYPE(None, C.POINTER(_NativeEvent), C.c_void_p)
 
 
 class Entity(C.Structure):
@@ -46,6 +60,9 @@ def _load(path):
         "client_stats": (C.c_int, (ptr, C.POINTER(Stats))),
         "client_rpc": (integer, (ptr, C.c_uint16, integer, pb, size)),
         "client_receive": (C.c_int, (ptr, pb, pb, size, C.POINTER(size))),
+        "client_set_callback": (None, (ptr, _Callback, ptr)),
+        "client_register_packet": (C.c_int, (ptr, C.c_uint16, size)),
+        "client_send_packet": (C.c_int, (ptr, C.c_uint16, pb, size)),
     }
     for name, (result, args) in signatures.items():
         function = getattr(api, "apexnet_" + name)
@@ -70,6 +87,9 @@ class Client:
         )
         if not self._handle:
             raise RuntimeError(self._error())
+        self._callback = None
+        self._callback_error = None
+        self._pumping = False
 
     def _error(self):
         return self._api.apexnet_last_error().decode("utf-8", errors="replace")
@@ -80,7 +100,16 @@ class Client:
         return self._handle
 
     def pump(self):
-        status = self._api.apexnet_client_pump(self._get())
+        if self._pumping:
+            raise RuntimeError("Cannot pump ApexNet from a callback")
+        self._pumping = True
+        try:
+            status = self._api.apexnet_client_pump(self._get())
+        finally:
+            self._pumping = False
+        if self._callback_error:
+            failure, self._callback_error = self._callback_error, None
+            raise failure
         if status == FAILED:
             raise RuntimeError(self._error())
         return status
@@ -129,13 +158,41 @@ class Client:
             return channel.value, bytes(data)
         return None
 
+    def set_event_handler(self, handler):
+        if self._pumping:
+            raise RuntimeError("Cannot replace the ApexNet event handler during a callback")
+        def dispatch(event, _userdata):
+            try:
+                event = event.contents
+                copied = C.string_at(event.data, event.size) if event.size else b""
+                handler(Event(event.type, event.peer, event.tick, event.packet_type, event.channel, copied))
+            except BaseException as error:
+                self._callback_error = error
+
+        self._callback = _Callback(dispatch) if handler is not None else _Callback()
+        self._api.apexnet_client_set_callback(self._get(), self._callback, None)
+
+    def register_packet(self, packet_type, max_payload=1024):
+        if not 1 <= packet_type <= 65535 or not 0 <= max_payload <= 1024:
+            raise ValueError("Invalid ApexNet custom packet registration")
+        return bool(self._api.apexnet_client_register_packet(self._get(), packet_type, max_payload))
+
+    def send_packet(self, packet_type, data=b""):
+        if not 1 <= packet_type <= 65535 or len(data) > 1024:
+            raise ValueError("Invalid ApexNet custom packet")
+        buffer = (C.c_uint8 * len(data)).from_buffer_copy(data)
+        return bool(self._api.apexnet_client_send_packet(self._get(), packet_type, buffer, len(data)))
+
     def disconnect(self):
         self._api.apexnet_client_disconnect(self._get())
 
     def close(self):
+        if self._pumping:
+            raise RuntimeError("Cannot close ApexNet from a callback")
         if self._handle:
             self._api.apexnet_client_destroy(self._handle)
             self._handle = None
+            self._callback = None
 
     def __enter__(self):
         return self
