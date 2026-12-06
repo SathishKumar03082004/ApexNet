@@ -386,6 +386,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     continue;
                 if (control->kind == Kind::incompatible && session == 0)
                     throw std::runtime_error("Server and client have no common transport version");
+                if (control->kind == Kind::kicked && session && control->session == session)
+                    throw std::runtime_error("Disconnected by the server administrator");
                 if (control->kind == Kind::full && session == 0 && !reported_full) {
                     std::cout << "Server is full. Waiting for a slot." << std::endl;
                     reported_full = true;

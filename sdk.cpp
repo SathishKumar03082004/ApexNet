@@ -82,6 +82,12 @@ struct apexnet_client {
     void process_control(const Control& control, Clock::time_point now) {
         if (control.nonce != nonce)
             return;
+        if (control.kind == ControlKind::kicked && session && control.session == session) {
+            session = 0;
+            status = APEXNET_CLOSED;
+            emit(APEXNET_EVENT_DISCONNECTED);
+            return;
+        }
         if (status == APEXNET_CLOSING) {
             if (control.kind == ControlKind::disconnected && control.session == session) {
                 status = APEXNET_CLOSED;

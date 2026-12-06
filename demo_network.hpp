@@ -19,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
@@ -78,6 +79,7 @@ struct UdpSocket {
         : raw_(family), capture_(diagnostics ? environment("APEXNET_CAPTURE") : "",
                    diagnostics ? environment("APEXNET_TRAFFIC_LOG") : ""),
           latency_(diagnostics ? setting("APEXNET_SIM_LATENCY_MS", 0, 0, 1000) : 0),
+          jitter_(diagnostics ? setting("APEXNET_SIM_JITTER_MS", 0, 0, 1000) : 0),
           loss_(diagnostics ? setting("APEXNET_SIM_LOSS_PERCENT", 0, 0, 100) : 0),
           random_(diagnostics ? setting("APEXNET_SIM_SEED", std::random_device{}(), 0,
                                         std::numeric_limits<unsigned>::max()) : 0) {}
@@ -88,6 +90,14 @@ struct UdpSocket {
     void bind_to(const Endpoint& destination) const { raw_.bind_to(destination); }
     void option(int level, int name, int value) const { raw_.option(level, name, value); }
     std::uint16_t bound_port() const { return raw_.bound_port(); }
+    // Set these from the socket's owning thread between packet phases.
+    void set_simulation(unsigned latency, unsigned jitter, unsigned loss) {
+        latency_ = std::chrono::milliseconds(latency);
+        jitter_ = std::chrono::milliseconds(jitter);
+        loss_ = loss;
+    }
+    using Trace = std::function<void(apexnet::TrafficKind, const Endpoint&, const apexnet::Bytes&)>;
+    void set_trace(Trace trace) { trace_ = std::move(trace); }
 
     const apexnet::Bytes* receive(Endpoint& source) {
         pump();
@@ -101,7 +111,7 @@ struct UdpSocket {
     }
 
     void send(const apexnet::Bytes& bytes, const Endpoint& destination) const {
-        if (loss_ || latency_.count()) {
+        if (loss_ || latency_.count() || jitter_.count()) {
             const std::lock_guard<std::mutex> lock(simulation_mutex_);
             if ((loss_ && std::uniform_int_distribution<unsigned>(0, 99)(random_) < loss_) ||
                 pending_.size() >= 4096) {
@@ -109,8 +119,11 @@ struct UdpSocket {
                 record(apexnet::TrafficKind::dropped, destination, bytes);
                 return;
             }
-            if (latency_.count()) {
-                pending_.push_back({Clock::now() + latency_, destination, bytes});
+            const int jitter = static_cast<int>(jitter_.count());
+            const int variation = jitter ? std::uniform_int_distribution<int>(-jitter, jitter)(random_) : 0;
+            const auto delay = std::max(0ms, latency_ + std::chrono::milliseconds(variation));
+            if (delay.count()) {
+                pending_.emplace(Clock::now() + delay, DelayedDatagram{destination, bytes});
                 return;
             }
         }
@@ -118,7 +131,7 @@ struct UdpSocket {
     }
 
     apexnet::TrafficTotals traffic() const { return traffic_.totals(); }
-    std::chrono::milliseconds simulated_latency() const { return latency_; }
+    std::chrono::milliseconds simulated_latency() const { return latency_ + jitter_; }
     bool records_snapshots() const { return capture_.records_snapshots(); }
     void record_snapshot(const apexnet::Snapshot& snapshot) {
         capture_.record(apexnet::TrafficKind::snapshot, {}, apexnet::encode(snapshot));
@@ -126,22 +139,21 @@ struct UdpSocket {
 
 private:
     struct DelayedDatagram {
-        Clock::time_point due;
         Endpoint destination;
         apexnet::Bytes bytes;
     };
 
     void pump() {
-        if (!latency_.count())
+        if (!latency_.count() && !jitter_.count() && pending_.empty())
             return;
         for (;;) {
             std::optional<DelayedDatagram> packet;
             {
                 const std::lock_guard<std::mutex> lock(simulation_mutex_);
-                if (pending_.empty() || pending_.front().due > Clock::now())
+                if (pending_.empty() || pending_.begin()->first > Clock::now())
                     return;
-                packet.emplace(std::move(pending_.front()));
-                pending_.pop_front();
+                packet.emplace(std::move(pending_.begin()->second));
+                pending_.erase(pending_.begin());
             }
             send_now(packet->bytes, packet->destination);
         }
@@ -150,6 +162,8 @@ private:
     void record(apexnet::TrafficKind kind, const Endpoint& address, const apexnet::Bytes& bytes) const {
         if (capture_.enabled())
             capture_.record(kind, endpoint_label(address), bytes);
+        if (trace_)
+            trace_(kind, address, bytes);
     }
 
     void send_now(const apexnet::Bytes& bytes, const Endpoint& destination) const {
@@ -162,11 +176,12 @@ private:
     apexnet::net::DatagramSocket raw_;
     mutable apexnet::TrafficCapture capture_;
     mutable apexnet::TrafficTracker traffic_;
-    const std::chrono::milliseconds latency_;
-    const unsigned loss_;
+    std::chrono::milliseconds latency_, jitter_;
+    unsigned loss_;
+    Trace trace_;
     mutable std::mutex simulation_mutex_;
     mutable std::mt19937 random_;
-    mutable std::deque<DelayedDatagram> pending_;
+    mutable std::multimap<Clock::time_point, DelayedDatagram> pending_;
     std::array<std::uint8_t, apexnet::udp_payload_limit> receive_scratch;
     apexnet::Bytes receive_buffer;
 };

@@ -34,6 +34,13 @@ jobs:
         run: cmake --build build --config Release --parallel 3
       - name: Unit and integration tests
         run: ctest --test-dir build -C Release --output-on-failure
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: ApexStudio loopback test
+        shell: bash
+        run: |
+          python -c 'import os, sys, unittest; from pathlib import Path; names={"win32": "Release/apexnet.dll", "darwin": "libapexnet.dylib"}; os.environ["APEXSTUDIO_TEST_LIBRARY"]=str((Path("build") / names.get(sys.platform, "libapexnet.so")).resolve()); sys.exit(not unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover("studio")).wasSuccessful())'
       - name: Load smoke test
         if: runner.os == 'Linux'
         run: ./build/apexnet_load_test 16 10

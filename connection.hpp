@@ -11,7 +11,7 @@ inline constexpr std::size_t security_overhead = 27;
 
 enum class ControlKind : std::uint8_t {
     hello = 1, welcome, ping, pong, disconnect, disconnected, incompatible, full,
-    discover, offer
+    discover, offer, kicked
 };
 
 struct Control {
@@ -68,7 +68,7 @@ inline Bytes encode(const Control& control) {
 inline std::optional<Control> decode_control(const Bytes& bytes) {
     if ((bytes.size() != 28 && bytes.size() != 40) || bytes[0] != 'A' || bytes[1] != 'C' ||
         bytes[2] != control_version || bytes[3] < 1 ||
-        bytes[3] > static_cast<std::uint8_t>(ControlKind::offer) ||
+        bytes[3] > static_cast<std::uint8_t>(ControlKind::kicked) ||
         bytes[16] == 0 || bytes[16] > bytes[17])
         return std::nullopt;
     const auto nonce = (static_cast<std::uint64_t>(read(bytes, 4, 4)) << 32) |

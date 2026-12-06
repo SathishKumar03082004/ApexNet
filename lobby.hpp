@@ -141,6 +141,26 @@ public:
         return true;
     }
 
+    bool admin_team(std::uint32_t player, Team team) {
+        auto* current = room_for(player);
+        if (!current)
+            return false;
+        auto& entry = *find(*current, player);
+        if (entry.spectator)
+            return false;
+        entry.team = team;
+        return true;
+    }
+
+    bool admin_spectator(std::uint32_t player, bool spectator) {
+        auto* current = room_for(player);
+        if (!current)
+            return false;
+        find(*current, player)->spectator = spectator;
+        elect(*current);
+        return true;
+    }
+
 private:
     template<class Entry>
     static auto find(Entry& room, std::uint32_t player) -> decltype(room.members.begin()) {

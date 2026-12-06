@@ -49,7 +49,8 @@ typedef struct apexnet_stats {
 enum apexnet_event_type {
     APEXNET_EVENT_STARTED = 1, APEXNET_EVENT_CONNECTED, APEXNET_EVENT_RECONNECTED,
     APEXNET_EVENT_DISCONNECTED, APEXNET_EVENT_SNAPSHOT, APEXNET_EVENT_MESSAGE,
-    APEXNET_EVENT_PACKET, APEXNET_EVENT_ERROR, APEXNET_EVENT_STOPPED
+    APEXNET_EVENT_PACKET, APEXNET_EVENT_ERROR, APEXNET_EVENT_STOPPED,
+    APEXNET_EVENT_TELEMETRY, APEXNET_EVENT_TRACE, APEXNET_EVENT_LOG
 };
 
 typedef struct apexnet_event {
@@ -75,6 +76,14 @@ typedef struct apexnet_server_config {
     uint16_t port, tick_rate, capacity, bandwidth_kib, packet_threads;
     uint32_t idle_timeout_ms, recovery_window_ms;
 } apexnet_server_config;
+
+enum apexnet_observation {
+    APEXNET_OBSERVE_TELEMETRY = 1, APEXNET_OBSERVE_PACKETS = 2
+};
+enum apexnet_admin_action {
+    APEXNET_ADMIN_KICK = 1, APEXNET_ADMIN_RED, APEXNET_ADMIN_BLUE,
+    APEXNET_ADMIN_SPECTATE, APEXNET_ADMIN_PLAY
+};
 
 APEXNET_API uint32_t apexnet_abi_version(void);
 APEXNET_API uint32_t apexnet_wire_version(void);
@@ -129,6 +138,10 @@ APEXNET_API int apexnet_server_register_packet(apexnet_server* server, uint16_t 
                                                size_t max_payload);
 APEXNET_API int apexnet_server_send_packet(apexnet_server* server, uint32_t peer,
                                            uint16_t packet_type, const uint8_t* data, size_t length);
+APEXNET_API void apexnet_server_observe(apexnet_server* server, unsigned flags);
+APEXNET_API int apexnet_server_set_simulation(apexnet_server* server, unsigned latency_ms,
+                                              unsigned jitter_ms, unsigned loss_percent);
+APEXNET_API int apexnet_server_admin(apexnet_server* server, uint32_t peer, int action);
 
 #ifdef __cplusplus
 }

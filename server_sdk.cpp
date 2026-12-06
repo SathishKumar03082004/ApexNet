@@ -141,4 +141,24 @@ int apexnet_server_send_packet(apexnet_server* server, std::uint32_t peer, std::
     catch (const std::exception& ex) { error(ex.what()); return 0; }
 }
 
+void apexnet_server_observe(apexnet_server* server, unsigned flags) {
+    if (server)
+        server->bridge.observation = flags & (APEXNET_OBSERVE_TELEMETRY | APEXNET_OBSERVE_PACKETS);
+}
+
+int apexnet_server_set_simulation(apexnet_server* server, unsigned latency, unsigned jitter, unsigned loss) {
+    if (!server || latency > 1000 || jitter > 1000 || loss > 100)
+        return 0;
+    try { server->bridge.simulate({latency, jitter, loss}); return 1; }
+    catch (const std::exception& ex) { error(ex.what()); return 0; }
+}
+
+int apexnet_server_admin(apexnet_server* server, std::uint32_t peer, int action) {
+    if (!server || server->bridge.state != APEXNET_SERVER_RUNNING || !peer ||
+        action < APEXNET_ADMIN_KICK || action > APEXNET_ADMIN_PLAY)
+        return 0;
+    try { return server->bridge.admin({peer, action}); }
+    catch (const std::exception& ex) { error(ex.what()); return 0; }
+}
+
 }

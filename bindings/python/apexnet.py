@@ -9,6 +9,10 @@ import sys
 CONNECTING, CONNECTED, RECONNECTING, CLOSING, CLOSED, FAILED = 0, 1, 2, 3, 4, -1
 LEFT, RIGHT, UP, DOWN = 1, 2, 4, 8
 STARTED, PEER_CONNECTED, PEER_RECONNECTED, PEER_DISCONNECTED, SNAPSHOT, MESSAGE, PACKET, ERROR, STOPPED = range(1, 10)
+TELEMETRY, TRACE, LOG = 10, 11, 12
+SERVER_IDLE, SERVER_STARTING, SERVER_RUNNING, SERVER_STOPPED, SERVER_FAILED = 0, 1, 2, 3, -1
+OBSERVE_TELEMETRY, OBSERVE_PACKETS = 1, 2
+KICK, RED, BLUE, SPECTATE, PLAY = range(1, 6)
 Event = namedtuple("Event", "type peer tick packet_type channel data")
 
 
@@ -37,6 +41,15 @@ class Stats(C.Structure):
         ("acknowledged_batches", C.c_uint64), ("lost_batches", C.c_uint64),
         ("rtt_ms", C.c_double), ("jitter_ms", C.c_double),
         ("send_target_bytes_per_second", C.c_double),
+    ]
+
+
+class _ServerConfig(C.Structure):
+    _fields_ = [
+        ("bind_address", C.c_char_p), ("account", C.c_char_p), ("key_hex", C.c_char_p),
+        ("port", C.c_uint16), ("tick_rate", C.c_uint16), ("capacity", C.c_uint16),
+        ("bandwidth_kib", C.c_uint16), ("packet_threads", C.c_uint16),
+        ("idle_timeout_ms", C.c_uint32), ("recovery_window_ms", C.c_uint32),
     ]
 
 
@@ -191,6 +204,111 @@ class Client:
             raise RuntimeError("Cannot close ApexNet from a callback")
         if self._handle:
             self._api.apexnet_client_destroy(self._handle)
+            self._handle = None
+            self._callback = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class Server:
+    """Embedded dedicated server. Poll and control it from the owning thread."""
+
+    def __init__(self, address="127.0.0.1", port=45000, account=None, key=None,
+                 tick_rate=20, capacity=32, bandwidth=128, threads=2, library=None):
+        for name, value, minimum, maximum in (
+            ("port", port, 0, 65535), ("tick rate", tick_rate, 1, 120),
+            ("capacity", capacity, 1, 255), ("bandwidth", bandwidth, 8, 1024),
+            ("packet threads", threads, 1, 8),
+        ):
+            if not isinstance(value, int) or not minimum <= value <= maximum:
+                raise ValueError(f"Invalid {name}")
+        self._api = _load(library)
+        self._bind()
+        config = _ServerConfig()
+        self._api.apexnet_server_config_init(C.byref(config))
+        config.bind_address = address.encode("utf-8")
+        config.account = (account or os.environ.get("APEXNET_USER") or "player").encode("utf-8")
+        config.key_hex = (key or os.environ.get("APEXNET_KEY") or "").encode("ascii")
+        config.port, config.tick_rate, config.capacity = port, tick_rate, capacity
+        config.bandwidth_kib, config.packet_threads = bandwidth, threads
+        self._handle = self._api.apexnet_server_create(C.byref(config))
+        if not self._handle:
+            raise RuntimeError(self._error())
+        self._events = None
+        self._callback = _Callback(self._collect)
+        self._api.apexnet_server_set_callback(self._handle, self._callback, None)
+
+    def _bind(self):
+        ptr, uint, size = C.c_void_p, C.c_uint, C.c_size_t
+        signatures = {
+            "config_init": (None, (C.POINTER(_ServerConfig),)),
+            "create": (ptr, (C.POINTER(_ServerConfig),)),
+            "start": (C.c_int, (ptr,)), "stop": (None, (ptr,)), "destroy": (None, (ptr,)),
+            "state": (C.c_int, (ptr,)), "port": (C.c_uint16, (ptr,)),
+            "set_callback": (None, (ptr, _Callback, ptr)), "poll": (size, (ptr, size)),
+            "observe": (None, (ptr, uint)),
+            "set_simulation": (C.c_int, (ptr, uint, uint, uint)),
+            "admin": (C.c_int, (ptr, C.c_uint32, C.c_int)),
+        }
+        for name, (result, args) in signatures.items():
+            function = getattr(self._api, "apexnet_server_" + name)
+            function.restype = result
+            function.argtypes = args
+
+    def _error(self):
+        return self._api.apexnet_last_error().decode("utf-8", errors="replace")
+
+    def _get(self):
+        if not self._handle:
+            raise RuntimeError("ApexNet server is closed")
+        return self._handle
+
+    def _collect(self, pointer, _userdata):
+        event = pointer.contents
+        data = C.string_at(event.data, event.size) if event.size else b""
+        self._events.append(Event(event.type, event.peer, event.tick, event.packet_type, event.channel, data))
+
+    @property
+    def state(self):
+        return self._api.apexnet_server_state(self._get())
+
+    @property
+    def port(self):
+        return self._api.apexnet_server_port(self._get())
+
+    def start(self):
+        if not self._api.apexnet_server_start(self._get()):
+            raise RuntimeError(self._error() or "Could not start ApexNet server")
+
+    def poll(self, limit=0):
+        self._events = []
+        self._api.apexnet_server_poll(self._get(), limit)
+        events, self._events = self._events, None
+        return events
+
+    def observe(self, telemetry=True, packets=True):
+        flags = (OBSERVE_TELEMETRY if telemetry else 0) | (OBSERVE_PACKETS if packets else 0)
+        self._api.apexnet_server_observe(self._get(), flags)
+
+    def simulate(self, latency=0, jitter=0, loss=0):
+        if not 0 <= latency <= 1000 or not 0 <= jitter <= 1000 or not 0 <= loss <= 100:
+            raise ValueError("Latency and jitter must be 0–1000 ms and loss must be 0–100%")
+        if not self._api.apexnet_server_set_simulation(self._get(), latency, jitter, loss):
+            raise RuntimeError("Could not apply network simulation")
+
+    def admin(self, peer, action):
+        return 0 < peer <= 0xFFFFFFFF and bool(self._api.apexnet_server_admin(self._get(), peer, action))
+
+    def stop(self):
+        self._api.apexnet_server_stop(self._get())
+
+    def close(self):
+        if self._handle:
+            self._api.apexnet_server_destroy(self._handle)
             self._handle = None
             self._callback = None
 

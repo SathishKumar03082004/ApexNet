@@ -119,7 +119,9 @@ write_basic_package_version_file(ApexNetConfigVersion.cmake COMPATIBILITY SameMa
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ApexNetConfig.cmake
               ${CMAKE_CURRENT_BINARY_DIR}/ApexNetConfigVersion.cmake DESTINATION ${package_dir})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES README.md SDK.md API.md console_input.hpp DESTINATION ${CMAKE_INSTALL_DATADIR}/apexnet)
+install(FILES README.md SDK.md API.md STUDIO.md console_input.hpp DESTINATION ${CMAKE_INSTALL_DATADIR}/apexnet)
+install(DIRECTORY studio/ DESTINATION ${CMAKE_INSTALL_DATADIR}/apexnet/studio
+    FILES_MATCHING PATTERN "*.py" PATTERN "test_*" EXCLUDE PATTERN "__pycache__" EXCLUDE)
 install(DIRECTORY bindings/ DESTINATION ${CMAKE_INSTALL_DATADIR}/apexnet/bindings
     FILES_MATCHING PATTERN "*.py" PATTERN "*.cs")
 install(DIRECTORY examples/ DESTINATION ${CMAKE_INSTALL_DATADIR}/apexnet/examples

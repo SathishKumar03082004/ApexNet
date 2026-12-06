@@ -6,11 +6,21 @@ namespace apexnet::runtime {
 
 void ServerBridge::publish(ServerEvent event) {
     const std::lock_guard<std::mutex> lock(mutex_);
+    if (event.type == APEXNET_EVENT_TELEMETRY) {
+        telemetry_ = std::move(event);
+        return;
+    }
+    if (event.type == APEXNET_EVENT_TRACE && events_.size() >= 256) {
+        ++missed_traces;
+        return;
+    }
     if (events_.size() >= 1024) {
         if (event.type == APEXNET_EVENT_PACKET)
             return;
         const auto packet = std::find_if(events_.begin(), events_.end(),
-            [](const ServerEvent& queued) { return queued.type == APEXNET_EVENT_PACKET; });
+            [](const ServerEvent& queued) {
+                return queued.type == APEXNET_EVENT_PACKET || queued.type == APEXNET_EVENT_TRACE;
+            });
         events_.erase(packet == events_.end() ? events_.begin() : packet);
     }
     events_.push_back(std::move(event));
@@ -19,15 +29,45 @@ void ServerBridge::publish(ServerEvent event) {
 std::deque<ServerEvent> ServerBridge::events(std::size_t limit) {
     const std::lock_guard<std::mutex> lock(mutex_);
     std::deque<ServerEvent> output;
-    if (!limit || limit >= events_.size()) {
+    if (!limit) {
         output.swap(events_);
+        if (telemetry_)
+            output.push_front(std::move(*telemetry_));
     } else {
-        for (std::size_t i = 0; i < limit; ++i) {
+        if (telemetry_)
+            output.push_back(std::move(*telemetry_));
+        while (output.size() < limit && !events_.empty()) {
             output.push_back(std::move(events_.front()));
             events_.pop_front();
         }
     }
+    telemetry_.reset();
     return output;
+}
+
+void ServerBridge::simulate(SimulationSettings value) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    simulation_ = value;
+}
+
+std::optional<SimulationSettings> ServerBridge::simulation() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(simulation_, std::nullopt);
+}
+
+bool ServerBridge::admin(AdminCommand command) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (commands_.size() >= 64)
+        return false;
+    commands_.push_back(command);
+    return true;
+}
+
+std::deque<AdminCommand> ServerBridge::commands() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    std::deque<AdminCommand> result;
+    result.swap(commands_);
+    return result;
 }
 
 bool ServerBridge::send(std::uint32_t peer, std::uint16_t type, const std::uint8_t* data, std::size_t size) {
@@ -177,6 +217,81 @@ struct Peer {
     double snapshot_wire_bytes = 0;
     apexnet::SpeedMeter dashboard_speed;
 };
+
+void log_event(ServerBridge* bridge, std::string message) {
+    if (bridge)
+        bridge->publish({APEXNET_EVENT_LOG, 0, 0, 0, Bytes(message.begin(), message.end())});
+}
+
+void json_text(std::ostream& output, std::string_view value) {
+    output << '"';
+    for (const unsigned char ch : value) {
+        if (ch == '"' || ch == '\\')
+            output << '\\' << ch;
+        else if (ch >= 32 && ch < 127)
+            output << ch;
+        else {
+            constexpr char digits[] = "0123456789abcdef";
+            output << "\\u00" << digits[ch >> 4] << digits[ch & 15];
+        }
+    }
+    output << '"';
+}
+
+Bytes studio_telemetry(const ServerDashboard& stats, const Lobby& lobby,
+                       const std::vector<Peer>& peers, const EntityStore& markers, std::uint64_t skipped) {
+    std::ostringstream output;
+    output.imbue(std::locale::classic());
+    output << "{\"tick\":" << stats.tick << ",\"uptime\":" << stats.uptime
+           << ",\"tick_hz\":" << stats.actual_tick_rate << ",\"target_hz\":" << stats.tick_rate
+           << ",\"capacity\":" << stats.capacity << ",\"tick_ms\":" << stats.work_ms
+           << ",\"up\":" << stats.rates.upload << ",\"down\":" << stats.rates.download
+           << ",\"sent\":" << stats.traffic.tx_packets << ",\"received\":" << stats.traffic.rx_packets
+           << ",\"drops\":" << stats.traffic.drops << ",\"skipped_trace\":" << skipped
+           << ",\"rejected\":" << stats.rejected << ",\"players\":[";
+    bool first = true;
+    for (const auto& row : stats.clients) {
+        if (!first)
+            output << ',';
+        first = false;
+        const auto* member = lobby.member(row.player);
+        output << "{\"id\":" << row.player << ",\"room\":" << row.room << ",\"role\":";
+        json_text(output, row.role);
+        output << ",\"team\":";
+        json_text(output, member && !member->spectator ? (member->team == Team::blue ? "Blue" : "Red") : "");
+        output << ",\"endpoint\":";
+        json_text(output, row.endpoint);
+        output << ",\"rtt\":" << row.link.smoothed_rtt_ms << ",\"jitter\":" << row.link.jitter_ms
+               << ",\"loss\":" << row.link.loss_percent() << ",\"up\":" << row.rates.upload
+               << ",\"down\":" << row.rates.download << '}';
+    }
+    output << "],\"entities\":[";
+    first = true;
+    const auto entity = [&](std::uint32_t id, std::uint32_t owner, std::uint16_t type,
+                             std::uint32_t x, std::uint32_t y) {
+        const auto* room = lobby.room(owner);
+        if (!room)
+            return;
+        if (!first)
+            output << ',';
+        first = false;
+        output << "{\"id\":" << id << ",\"owner\":" << owner << ",\"type\":" << type
+               << ",\"room\":" << room->id << ",\"x\":" << x / 1000.0 << ",\"y\":" << y / 1000.0 << '}';
+    };
+    for (const auto& peer : peers) {
+        if (peer.session_confirmed && lobby.playing(peer.player.id)) {
+            const auto& player = peer.movement.latest();
+            entity(player.id, player.id, player_type, player.x, player.y);
+        }
+    }
+    for (const auto& entry : markers.entities()) {
+        const auto& marker = entry.second;
+        entity(marker.id, marker.owner, marker.type, marker.x, marker.y);
+    }
+    output << "]}";
+    const auto text = output.str();
+    return Bytes(text.begin(), text.end());
+}
 
 apexnet::Bytes encode_status(const apexnet::Lobby& lobby, const Peer& viewer,
                              const std::vector<Peer>& peers, const apexnet::Secret& server_secret) {
@@ -412,6 +527,23 @@ void run_server(const ServerOptions& options, ServerBridge* bridge) {
     };
     std::uint32_t tick = 0;
     const auto epoch = Clock::now();
+    if (bridge) {
+        socket.set_trace([bridge, epoch](TrafficKind kind, const Endpoint& endpoint, const Bytes& bytes) {
+            if (!(bridge->observation.load(std::memory_order_relaxed) & APEXNET_OBSERVE_PACKETS))
+                return;
+            const auto address = endpoint_label(endpoint);
+            if (address.size() > 255)
+                return;
+            Bytes data{static_cast<std::uint8_t>(kind)};
+            data.reserve(10 + address.size() + bytes.size());
+            append64(data, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - epoch).count()));
+            data.push_back(static_cast<std::uint8_t>(address.size()));
+            data.insert(data.end(), address.begin(), address.end());
+            data.insert(data.end(), bytes.begin(), bytes.end());
+            bridge->publish({APEXNET_EVENT_TRACE, 0, 0, 0, std::move(data)});
+        });
+    }
     auto next_tick = epoch;
     auto next_roster = epoch;
     auto next_cleanup = epoch;
@@ -426,6 +558,10 @@ void run_server(const ServerOptions& options, ServerBridge* bridge) {
     std::uint64_t total_rejected = 0, total_limited = 0, total_invalid = 0;
     while (!bridge || !bridge->stopping) {
         const auto now = Clock::now();
+        if (bridge) {
+            if (const auto settings = bridge->simulation())
+                socket.set_simulation(settings->latency, settings->jitter, settings->loss);
+        }
         const auto seconds = milliseconds(now, epoch) / 1000;
         const auto bucket = static_cast<std::uint32_t>(seconds / 5);
         if (now >= next_cleanup) {
@@ -442,6 +578,9 @@ void run_server(const ServerOptions& options, ServerBridge* bridge) {
             if (options.console && (rejected || limited || invalid_input))
                 std::cout << "Rejected datagrams: " << rejected << ", blocked or rate-limited: "
                           << limited << ", invalid inputs: " << invalid_input << std::endl;
+            if (bridge && (rejected || limited || invalid_input))
+                log_event(bridge, "Rejected " + std::to_string(rejected) + ", limited " +
+                    std::to_string(limited) + ", invalid input " + std::to_string(invalid_input));
             total_rejected += rejected;
             total_limited += limited;
             total_invalid += invalid_input;
@@ -800,6 +939,40 @@ void run_server(const ServerOptions& options, ServerBridge* bridge) {
         }
 
         if (bridge) {
+            for (const auto& command : bridge->commands()) {
+                const auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer& other) {
+                    return other.session_confirmed && other.player.id == command.peer;
+                });
+                const auto id = std::to_string(command.peer);
+                if (peer == peers.end()) {
+                    log_event(bridge, "Player " + id + " is no longer connected.");
+                    continue;
+                }
+                if (command.action == APEXNET_ADMIN_KICK) {
+                    const auto payload = encode(Control{ControlKind::kicked, peer->nonce, peer->transport_session});
+                    for (int copy = 0; copy < 3; ++copy)
+                        socket.send(peer->crypto->seal(payload), peer->address);
+                    markers.disconnect(command.peer);
+                    lobby.leave(command.peer);
+                    bridge->publish({APEXNET_EVENT_DISCONNECTED, command.peer, tick});
+                    peers.erase(peer);
+                    log_event(bridge, "Kicked player " + id + ".");
+                } else if (command.action == APEXNET_ADMIN_RED || command.action == APEXNET_ADMIN_BLUE) {
+                    const bool red = command.action == APEXNET_ADMIN_RED;
+                    const bool changed = lobby.admin_team(command.peer, red ? Team::red : Team::blue);
+                    log_event(bridge, changed ? "Assigned player " + id + " to " + (red ? "Red." : "Blue.")
+                                              : "Cannot assign a team to player " + id + ".");
+                } else {
+                    const bool spectator = command.action == APEXNET_ADMIN_SPECTATE;
+                    if (lobby.admin_spectator(command.peer, spectator)) {
+                        peer->movement.reset(tick, peer->movement.latest());
+                        log_event(bridge, "Set player " + id + (spectator ? " to spectator." : " to active player."));
+                    } else {
+                        log_event(bridge, "Player " + id + " is outside a room.");
+                    }
+                }
+                next_roster = now;
+            }
             for (auto& message : bridge->outgoing()) {
                 const auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer& other) {
                     return other.session_confirmed && other.player.id == message.peer;
@@ -875,7 +1048,8 @@ void run_server(const ServerOptions& options, ServerBridge* bridge) {
             const auto work = milliseconds(Clock::now(), now);
             tick_work_ms = tick_work_ms == 0 ? work : 0.875 * tick_work_ms + 0.125 * work;
         }
-        if (!dashboard_path.empty() && now >= next_dashboard) {
+        const bool observing = bridge && (bridge->observation & APEXNET_OBSERVE_TELEMETRY);
+        if ((!dashboard_path.empty() || observing) && now >= next_dashboard) {
             apexnet::ServerDashboard stats;
             stats.capacity = capacity;
             stats.tick_rate = tick_rate;
@@ -902,17 +1076,24 @@ void run_server(const ServerOptions& options, ServerBridge* bridge) {
                     link, peer.dashboard_speed.sample(seconds, link.tx_bytes, link.rx_bytes),
                     peer.pacer.bytes_per_second(), peer.pacer.snapshot_hz(tick_rate, peer.snapshot_wire_bytes)});
             }
-            try {
-                apexnet::write_dashboard(dashboard_path, stats);
-                dashboard_error_reported = false;
-            } catch (const std::runtime_error& error) {
-                if (!dashboard_error_reported)
-                    std::cerr << "Dashboard: " << error.what() << '\n';
-                dashboard_error_reported = true;
+            if (observing)
+                bridge->publish({APEXNET_EVENT_TELEMETRY, 0, tick, 0,
+                    studio_telemetry(stats, lobby, peers, markers, bridge->missed_traces)});
+            if (!dashboard_path.empty()) {
+                try {
+                    apexnet::write_dashboard(dashboard_path, stats);
+                    dashboard_error_reported = false;
+                } catch (const std::runtime_error& error) {
+                    if (!dashboard_error_reported) {
+                        std::cerr << "Dashboard: " << error.what() << '\n';
+                        log_event(bridge, std::string("Dashboard: ") + error.what());
+                    }
+                    dashboard_error_reported = true;
+                }
             }
             dashboard_tick = tick;
             last_dashboard = now;
-            next_dashboard = now + 1s;
+            next_dashboard = now + (observing ? 200ms : 1s);
         }
         std::this_thread::sleep_until(std::min(next_tick, now + 5ms));
     }

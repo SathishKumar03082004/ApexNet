@@ -12,6 +12,9 @@ See [the API and automation guide](API.md) for event callbacks, embedded server
 settings, custom packets, serialization, load and fuzz tests, Docker, and the
 Grid Duel and Counter Rush sample games.
 
+[ApexStudio](STUDIO.md) is the graphical workspace for local ApexNet servers,
+live network and world inspection, simulated impairment, replay, and load testing.
+
 ## Build and run
 
 With MinGW GCC and CMake on Windows, run the following in PowerShell.
@@ -297,6 +300,7 @@ Optional environment settings on either endpoint:
 | `APEXNET_TRAFFIC_LOG` | CSV log with timestamps, source or destination, direction, size, and visible packet type |
 | `APEXNET_CAPTURE` | Binary `.apxcap` recording of wire datagrams and simulated drops. Clients also record accepted player-position snapshots for offline replay. |
 | `APEXNET_SIM_LATENCY_MS` | Outbound UDP delay, 0–1,000 ms |
+| `APEXNET_SIM_JITTER_MS` | Random outbound delay variation around the configured delay, 0–1,000 ms |
 | `APEXNET_SIM_LOSS_PERCENT` | Random outbound UDP drop probability, 0–100 |
 | `APEXNET_SIM_SEED` | Optional unsigned seed for repeatable drop decisions on that endpoint |
 

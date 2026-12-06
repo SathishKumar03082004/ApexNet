@@ -35,11 +35,16 @@ struct OutgoingPacket {
     Bytes payload;
 };
 
+struct SimulationSettings { unsigned latency, jitter, loss; };
+struct AdminCommand { std::uint32_t peer; int action; };
+
 class ServerBridge {
 public:
     std::atomic<bool> stopping{false};
     std::atomic<int> state{APEXNET_SERVER_IDLE};
     std::atomic<std::uint16_t> port{0};
+    std::atomic<unsigned> observation{0};
+    std::atomic<std::uint64_t> missed_traces{0};
 
     bool register_packet(std::uint16_t type, std::size_t maximum) {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -53,12 +58,19 @@ public:
     std::deque<ServerEvent> events(std::size_t limit);
     bool send(std::uint32_t peer, std::uint16_t type, const std::uint8_t* data, std::size_t size);
     std::deque<OutgoingPacket> outgoing();
+    void simulate(SimulationSettings value);
+    std::optional<SimulationSettings> simulation();
+    bool admin(AdminCommand command);
+    std::deque<AdminCommand> commands();
 
 private:
     std::mutex mutex_;
     PacketRegistry registry_;
     std::deque<ServerEvent> events_;
     std::deque<OutgoingPacket> outgoing_;
+    std::optional<ServerEvent> telemetry_;
+    std::optional<SimulationSettings> simulation_;
+    std::deque<AdminCommand> commands_;
 };
 
 void run_server(const ServerOptions& options, ServerBridge* bridge = nullptr);

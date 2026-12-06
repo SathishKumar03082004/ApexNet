@@ -50,6 +50,21 @@ encrypted reliable unordered channel 7. Receiving an unknown ID or oversized
 payload does not deliver an application event. A successful send queues the
 packet locally. It does not confirm remote delivery.
 
+## Local diagnostics and moderation
+
+`apexnet_server_observe` opts an embedded host into telemetry and/or wire
+packet events. The latest telemetry event carries JSON for aggregate rates,
+tick timing, connected peers, and authoritative 2D entities. Packet events
+carry one direction byte (0 RX, 1 TX, 2 simulated drop), an eight-byte
+big-endian microsecond timestamp, one byte of address length, the numeric
+endpoint label, and the original UDP datagram. The observer retains a
+bounded packet queue.
+
+`apexnet_server_set_simulation` changes outbound latency, jitter, and loss in
+the running host. `apexnet_server_admin` queues a kick, team reassignment, or
+player/spectator role change by stable player ID. The server reports the
+result through a log event.
+
 The Python and C# client bindings expose the same event and custom packet
 functions. Register before sending and pump repeatedly to deliver incoming
 packets to your event handler.
