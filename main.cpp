@@ -4,6 +4,7 @@
 
 #include "transport.hpp"
 #include "simulation.hpp"
+#include "replication.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,7 +13,6 @@
 #include <cstring>
 #include <iostream>
 #include <iterator>
-#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -31,6 +31,12 @@ constexpr std::uint8_t state_channel = 0;
 constexpr std::uint8_t reset_channel = 1;
 constexpr std::uint8_t test_channel = 2;
 constexpr std::uint8_t tag_channel = 4;
+constexpr std::uint8_t receipt_channel = 3;
+constexpr std::uint8_t event_channel = 5;
+constexpr std::uint8_t rpc_channel = 6;
+constexpr std::uint16_t player_type = 1, marker_type = 2;
+constexpr std::uint32_t interest_radius = 240000;
+enum Method : std::uint16_t { spawn_marker = 1, delete_marker, transfer_marker, set_score };
 
 double milliseconds(Clock::time_point time, Clock::time_point epoch) {
     return std::chrono::duration<double, std::milli>(time - epoch).count();
@@ -151,7 +157,54 @@ struct Peer {
     bool session_confirmed = false;
     std::optional<std::uint32_t> last_probe;
     Clock::time_point next_tag{};
+    Clock::time_point next_event{};
+    apexnet::WorldPublisher publisher{};
 };
+
+apexnet::RpcRouter demo_rpcs(apexnet::EntityStore& markers, const std::vector<Peer>& peers) {
+    using apexnet::Rpc;
+    const auto reply = [](const Rpc& request, bool success) {
+        return Rpc{request.method, request.request, request.entity, {static_cast<std::uint8_t>(success)}};
+    };
+    const auto find_peer = [&peers](std::uint32_t id) {
+        return std::find_if(peers.begin(), peers.end(), [id](const Peer& peer) {
+            return peer.session_confirmed && peer.player.id == id;
+        });
+    };
+    apexnet::RpcRouter router;
+    router.add(spawn_marker, [&, reply, find_peer](std::uint32_t caller, const Rpc& request) {
+        const auto peer = find_peer(caller);
+        if (peer == peers.end() || request.entity != 0 || !request.arguments.empty() ||
+            markers.entities().size() >= apexnet::entity_limit - apexnet::max_players)
+            return reply(request, false);
+        const auto& player = peer->movement.latest();
+        const auto id = markers.spawn(marker_type, player.id, player.x, player.y);
+        auto response = reply(request, id.has_value());
+        response.entity = id.value_or(0);
+        return response;
+    });
+    router.add(delete_marker, [&markers, reply](std::uint32_t caller, const Rpc& request) {
+        return reply(request, request.arguments.empty() && markers.destroy(request.entity, caller));
+    });
+    router.add(transfer_marker, [&, reply, find_peer](std::uint32_t caller, const Rpc& request) {
+        if (request.arguments.size() != 4)
+            return reply(request, false);
+        const auto target = apexnet::read(request.arguments, 0, 4);
+        const auto recipient = find_peer(target);
+        const auto* marker = markers.find(request.entity);
+        const bool allowed = target != caller && recipient != peers.end() && marker &&
+            apexnet::in_interest(*marker, recipient->movement.latest(), interest_radius);
+        return reply(request, allowed && markers.transfer(request.entity, caller, target));
+    });
+    router.add(set_score, [&markers, reply](std::uint32_t caller, const Rpc& request) {
+        if (request.arguments.size() != 4)
+            return reply(request, false);
+        const auto value = apexnet::read(request.arguments, 0, 4);
+        return reply(request, value <= 1000000 && markers.set(request.entity, caller, 1,
+                                                             static_cast<std::int32_t>(value)));
+    });
+    return router;
+}
 
 std::uint64_t new_nonce() {
     std::random_device random;
@@ -232,7 +285,9 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     const auto interval = std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double>(1.0 / tick_rate));
     std::vector<Peer> peers;
-    std::uint32_t next_id = std::random_device{}();
+    apexnet::EntityStore markers;
+    const auto rpcs = demo_rpcs(markers, peers);
+    std::uint32_t next_id = std::random_device{}() & (apexnet::game_entity_bit - 1);
     std::uint64_t issued_sessions = 0;
     std::uint32_t tick = 0;
     const auto epoch = Clock::now();
@@ -240,7 +295,10 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     for (;;) {
         const auto now = Clock::now();
         peers.erase(std::remove_if(peers.begin(), peers.end(), [&](const Peer& peer) {
-            return peer.link.failed() || now - peer.last_heartbeat >= idle_timeout;
+            const bool expired = peer.link.failed() || now - peer.last_heartbeat >= idle_timeout;
+            if (expired)
+                markers.disconnect(peer.player.id);
+            return expired;
         }), peers.end());
 
         for (int i = 0; i < 256; ++i) {
@@ -285,11 +343,11 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                         if (peer->nonce == control->nonce)
                             reply(Kind::welcome, peer->player.id);
                     } else if (peers.size() >= capacity ||
-                               issued_sessions == std::numeric_limits<std::uint32_t>::max()) {
+                               issued_sessions == apexnet::game_entity_bit - 1) {
                         reply(Kind::full);
                     } else {
-                        if (++next_id == 0)
-                            ++next_id;
+                        if (++next_id == apexnet::game_entity_bit)
+                            next_id = 1;
                         ++issued_sessions;
                         peers.push_back({source, apexnet::spawn(next_id), control->nonce, now});
                         reply(Kind::welcome, next_id);
@@ -310,8 +368,10 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                 case Kind::disconnect:
                     if (control->session != 0 && (matches || peer == peers.end()))
                         reply(Kind::disconnected, control->session);
-                    if (matches)
+                    if (matches) {
+                        markers.disconnect(peer->player.id);
                         peers.erase(peer);
+                    }
                     break;
                 default:
                     break;
@@ -327,6 +387,26 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                     if (const auto inputs = apexnet::decode_inputs(message.payload))
                         for (const auto& input : *inputs)
                             peer->movement.submit(input, tick_rate);
+                } else if (message.channel == receipt_channel) {
+                    if (message.payload == apexnet::Bytes{0})
+                        peer->publisher.acknowledge(std::nullopt);
+                    else if (message.payload.size() == 5 && message.payload.front() == 1)
+                        peer->publisher.acknowledge(apexnet::read(message.payload, 1, 4));
+                } else if (message.channel == rpc_channel) {
+                    if (const auto request = apexnet::decode_rpc(message.payload))
+                        peer->link.queue(rpc_channel, apexnet::encode_rpc(rpcs.invoke(peer->player.id, *request)));
+                } else if (message.channel == event_channel && now >= peer->next_event) {
+                    const auto event = apexnet::decode_event(message.payload);
+                    if (!event || event->type != 1 || event->payload != apexnet::Bytes{42})
+                        continue;
+                    peer->next_event = now + 200ms;
+                    const auto source = peer->movement.latest();
+                    const apexnet::Entity origin{source.id, player_type, source.id, source.x, source.y, {}};
+                    const auto payload = apexnet::encode_event({event->type, source.id, event->payload});
+                    for (auto& recipient : peers)
+                        if (recipient.session_confirmed &&
+                            apexnet::in_interest(origin, recipient.movement.latest(), interest_radius))
+                            recipient.link.queue(event_channel, payload);
                 } else if (message.channel == reset_channel && message.payload == apexnet::Bytes{1}) {
                     peer->movement.teleport(apexnet::spawn(peer->player.id));
                     peer->link.queue(reset_channel, {1});
@@ -362,19 +442,25 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
         }
 
         if (now >= next_tick) {
-            apexnet::Snapshot snapshot{++tick, 0, {},
-                static_cast<std::uint64_t>(milliseconds(now, epoch))};
+            ++tick;
+            const auto time_ms = static_cast<std::uint64_t>(milliseconds(now, epoch));
+            auto world = markers.entities();
             for (auto& peer : peers) {
                 if (!peer.session_confirmed)
                     continue;
                 peer.movement.advance(tick, tick_rate);
-                snapshot.players.push_back(peer.movement.latest());
+                const auto& player = peer.movement.latest();
+                world.emplace(player.id, apexnet::Entity{
+                    player.id, player_type, player.id, player.x, player.y, {}});
             }
             for (auto& peer : peers) {
                 if (!peer.session_confirmed)
                     continue;
-                snapshot.recipient = peer.player.id;
-                peer.link.queue(state_channel, apexnet::encode(snapshot));
+                apexnet::WorldFrame frame{tick, peer.player.id, time_ms, {}};
+                for (const auto& entity : world)
+                    if (apexnet::in_interest(entity.second, peer.movement.latest(), interest_radius))
+                        frame.entities.insert(entity);
+                peer.link.queue(state_channel, peer.publisher.publish(std::move(frame), 2 * tick_rate));
             }
             next_tick += interval;
             if (next_tick <= now)
@@ -388,7 +474,7 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
 }
 
 void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint8_t direction,
-                bool exercise_reliable) {
+                bool exercise_reliable, bool exercise_replication) {
     const auto server = endpoint(ip, port);
     const auto family = server.storage.ss_family;
     UdpSocket socket(family);
@@ -397,6 +483,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
 
     if (duration == 0)
         std::cout << "WASD moves, Space stops, F tags a nearby player, R resets, U tests echo, Q quits."
+                  << "\nB spawns a marker, V sets its score, O transfers it, N destroys it, E waves."
                   << std::endl;
     using Kind = apexnet::ControlKind;
     const auto start = Clock::now();
@@ -417,6 +504,12 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     apexnet::ServerClock server_clock;
     apexnet::Prediction prediction;
     apexnet::InterpolationBuffer interpolation;
+    apexnet::WorldSubscriber subscriber;
+    std::uint32_t rpc_request = 0;
+    std::uint32_t exercise_marker = 0;
+    bool marker_requested = false, score_requested = false, event_requested = false;
+    bool event_received = false, delete_requested = false, marker_removed = false;
+    std::optional<Clock::time_point> marker_ready;
     double probe_sent = 0;
     double view_time = 0;
     bool tag_requested = false;
@@ -428,11 +521,25 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     bool echo_confirmed = false;
     const apexnet::Bytes echo(2500, 42);
     apexnet::Link link;
+    const auto call = [&](Method method, std::uint32_t entity = 0, apexnet::Bytes args = {}) {
+        if (++rpc_request == 0)
+            ++rpc_request;
+        return link.queue(rpc_channel, apexnet::encode_rpc({method, rpc_request, entity, std::move(args)}));
+    };
+    const auto word = [](std::uint32_t value) {
+        apexnet::Bytes bytes;
+        apexnet::append(bytes, value, 4);
+        return bytes;
+    };
+    const auto wave = [&] {
+        return link.queue(event_channel, apexnet::encode_event({1, 0, {42}}));
+    };
     while (!quitting && (duration == 0 || Clock::now() < deadline)) {
         const auto now = Clock::now();
         if (duration == 0) {
             while (_kbhit()) {
-                switch (_getch()) {
+                const int key = _getch();
+                switch (key) {
                 case 'a': direction = 1; break;
                 case 'd': direction = 2; break;
                 case 'w': direction = 4; break;
@@ -453,6 +560,46 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     else if (!link.queue(test_channel, echo))
                         std::cout << "Test queue is full." << std::endl;
                     break;
+                case 'b': case 'v': case 'o': case 'n': case 'e': {
+                    const auto* frame = subscriber.latest();
+                    if (!connected || !frame) {
+                        std::cout << "Waiting for world state." << std::endl;
+                        break;
+                    }
+                    if (key == 'b' || key == 'e') {
+                        if (!(key == 'b' ? call(spawn_marker) : wave()))
+                            std::cout << "Action queue is full." << std::endl;
+                        break;
+                    }
+                    const auto marker = std::find_if(frame->entities.begin(), frame->entities.end(),
+                        [&](const auto& entry) {
+                            return entry.second.type == marker_type && entry.second.owner == session;
+                        });
+                    if (marker == frame->entities.end()) {
+                        std::cout << "Spawn or receive an owned marker first." << std::endl;
+                        break;
+                    }
+                    if (key == 'n') {
+                        call(delete_marker, marker->first);
+                    } else if (key == 'v') {
+                        const auto& variables = marker->second.variables;
+                        const auto score = variables.count(1) ? variables.at(1) : 0;
+                        call(set_score, marker->first, word(static_cast<std::uint32_t>(score) + 1));
+                    } else {
+                        const auto recipient = std::find_if(frame->entities.begin(), frame->entities.end(),
+                            [&](const auto& entry) {
+                                const auto& other = entry.second;
+                                return other.id != session && other.type == player_type &&
+                                    apexnet::in_interest(marker->second,
+                                        {other.id, other.x, other.y}, interest_radius);
+                            });
+                        if (recipient != frame->entities.end())
+                            call(transfer_marker, marker->first, word(recipient->first));
+                        else
+                            std::cout << "No nearby recipient for this marker." << std::endl;
+                    }
+                    break;
+                }
                 case 'q': quitting = true; break;
                 }
             }
@@ -511,13 +658,57 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     std::cout << "Historical tag at tick " << apexnet::read(message.payload, 0, 4)
                               << (target ? " reached player " + std::to_string(target) : " missed")
                               << '.' << std::endl;
+                } else if (message.channel == rpc_channel) {
+                    const auto reply = apexnet::decode_rpc(message.payload);
+                    if (reply && reply->arguments.size() == 1) {
+                        const bool accepted = reply->arguments[0] == 1;
+                        std::cout << "RPC " << reply->method << (accepted ? " accepted" : " denied")
+                                  << " for entity " << reply->entity << '.' << std::endl;
+                        if (accepted && exercise_replication && reply->method == spawn_marker)
+                            exercise_marker = reply->entity;
+                    }
+                } else if (message.channel == event_channel) {
+                    if (const auto event = apexnet::decode_event(message.payload)) {
+                        std::cout << "Game event " << event->type << " from player "
+                                  << event->sender << '.' << std::endl;
+                        event_received |= event->type == 1 && event->sender == session;
+                    }
                 } else if (message.channel == state_channel) {
-                    auto snapshot = apexnet::decode_snapshot(message.payload);
-                    if (snapshot && snapshot->recipient == session &&
-                        interpolation.push(std::move(*snapshot), milliseconds(now, start))) {
-                        saw_snapshot = true;
-                        const auto& latest = interpolation.latest();
-                        prediction.reconcile(latest.tick, *apexnet::find_player(latest, session), tick_rate);
+                    const auto* previous = subscriber.latest();
+                    if (!subscriber.receive(message.payload, session))
+                        continue;
+                    const auto& frame = *subscriber.latest();
+                    apexnet::Snapshot snapshot{frame.tick, frame.recipient, {}, frame.time_ms};
+                    for (const auto& entry : frame.entities) {
+                        const auto& entity = entry.second;
+                        if (entity.type == player_type && entity.x <= 799000 && entity.y <= 599000) {
+                            snapshot.players.push_back({entity.id, entity.x, entity.y});
+                        } else if (entity.type == marker_type) {
+                            const auto score = entity.variables.count(1) ? entity.variables.at(1) : 0;
+                            const auto* old = [&]() -> const apexnet::Entity* {
+                                if (!previous)
+                                    return nullptr;
+                                const auto found = previous->entities.find(entity.id);
+                                return found == previous->entities.end() ? nullptr : &found->second;
+                            }();
+                            if (!old || old->owner != entity.owner || old->variables != entity.variables)
+                                std::cout << "Marker " << entity.id << " owner " << entity.owner
+                                          << " score " << score << '.' << std::endl;
+                            if (entity.id == exercise_marker && score == 7 && !marker_ready)
+                                marker_ready = now;
+                        }
+                    }
+                    if (previous) {
+                        for (const auto& entry : previous->entities) {
+                            if (entry.second.type == marker_type && frame.entities.count(entry.first) == 0) {
+                                std::cout << "Marker " << entry.first << " left the replica." << std::endl;
+                                marker_removed |= entry.first == exercise_marker;
+                            }
+                        }
+                    }
+                    if (const auto* self = apexnet::find_player(snapshot, session)) {
+                        prediction.reconcile(snapshot.tick, *self, tick_rate);
+                        saw_snapshot = interpolation.push(std::move(snapshot), milliseconds(now, start));
                     }
                 }
             }
@@ -538,6 +729,11 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             server_clock = apexnet::ServerClock{};
             prediction = apexnet::Prediction{};
             interpolation = apexnet::InterpolationBuffer{};
+            subscriber = apexnet::WorldSubscriber{};
+            exercise_marker = 0;
+            marker_requested = score_requested = event_requested = false;
+            event_received = delete_requested = marker_removed = false;
+            marker_ready.reset();
             view_time = 0;
             next_control = now;
         }
@@ -555,6 +751,16 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 reset_sent = link.queue(reset_channel, {1});
             if (exercise_reliable && !echo_sent)
                 echo_sent = link.queue(test_channel, echo);
+            if (exercise_replication && subscriber.latest()) {
+                if (!marker_requested)
+                    marker_requested = call(spawn_marker);
+                if (exercise_marker && !score_requested)
+                    score_requested = call(set_score, exercise_marker, word(7));
+                if (marker_ready && !event_requested && now - *marker_ready >= 750ms)
+                    event_requested = wave();
+                if (marker_ready && !delete_requested && now - *marker_ready >= 2s)
+                    delete_requested = call(delete_marker, exercise_marker);
+            }
             if (!interpolation.empty()) {
                 const auto& latest = interpolation.latest();
                 const double server_now = server_clock.server_time(milliseconds(now, start));
@@ -565,6 +771,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 prediction.advance(lead, direction, tick_rate);
                 if (now >= next_input) {
                     link.queue(state_channel, apexnet::encode_inputs(prediction.pending()));
+                    link.queue(receipt_channel, subscriber.receipt());
                     next_input = now + client_interval;
                 }
                 if (now >= next_print || tag_requested || (exercise_reliable && !tag_sent)) {
@@ -621,6 +828,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
         throw std::runtime_error("No snapshot received before the client ended");
     if (exercise_reliable && !(reset_confirmed && echo_confirmed && tag_confirmed))
         throw std::runtime_error("Demo did not receive all three confirmations");
+    if (exercise_replication && !(marker_ready && event_received && marker_removed))
+        throw std::runtime_error("Replication demo did not observe the score, event, and removal");
 }
 
 unsigned number(std::string_view value, unsigned min, unsigned max) {
@@ -652,13 +861,15 @@ int main(int argc, char** argv) {
             const auto port = static_cast<std::uint16_t>(argc > 3 ? number(argv[3], 1, 65535) : 45000);
             const unsigned duration = argc > 4 ? number(argv[4], 1, 86400) : 0;
             const auto direction = static_cast<std::uint8_t>(argc > 5 ? number(argv[5], 0, 15) : 0);
-            if (argc > 6 && std::string_view(argv[6]) != "verify")
-                throw std::runtime_error("Expected verify as the final argument");
-            run_client(argc > 2 ? argv[2] : "127.0.0.1", port, duration, direction, argc > 6);
+            const std::string_view exercise = argc > 6 ? argv[6] : "";
+            if (!exercise.empty() && exercise != "verify" && exercise != "replicate")
+                throw std::runtime_error("Expected verify or replicate as the final argument");
+            run_client(argc > 2 ? argv[2] : "127.0.0.1", port, duration, direction,
+                       exercise == "verify", exercise == "replicate");
         } else {
             std::cout << "apexnet server [port] [bind-ip] [tick-hz] [capacity]\n"
                       << "apexnet discover [port] [target-ip]\n"
-                      << "apexnet client [server-ip] [port] [duration-seconds] [direction-mask] [verify]\n";
+                      << "apexnet client [server-ip] [port] [duration-seconds] [direction-mask] [verify|replicate]\n";
             return argc == 1 ? 0 : 1;
         }
     } catch (const std::exception& error) {

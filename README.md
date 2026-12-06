@@ -1,8 +1,8 @@
 # ApexNet
 
-ApexNet v3 is a C++17 UDP transport and authoritative 2D movement demo for
+ApexNet v4 is a C++17 UDP transport and authoritative 2D movement demo for
 Windows. It supports IPv4, IPv6, and dual-stack servers. The transport uses
-wire version 3. Upgrade both endpoints for the new tick-based payloads.
+wire version 4. Upgrade both endpoints for entity replication.
 
 ## Build and run
 
@@ -28,6 +28,14 @@ round-trip time. Start another client to see interpolation and try tagging a
 nearby player. For an automated check, run
 `apexnet client 127.0.0.1 45000 3 2 verify`. It checks the reset, fragmented echo,
 and historical tag response.
+
+Press **B** to spawn a marker, **V** to increment its score, **O** to transfer
+it to a nearby player, **N** to destroy it, or **E** to wave. Clients report
+marker ownership, score changes, removals, and received waves in the console.
+With two clients, press **B** and **V** in the first before connecting the
+second to see a late join synchronize the existing marker and score. You can
+also run `apexnet client 127.0.0.1 45000 5 0 replicate` to exercise marker
+spawning, a score update, a live event, and destruction.
 
 The server defaults to 127.0.0.1, port 45000, 20 Hz, and 32 players. The fourth
 argument after `server` sets capacity from 1 to 255, and the third sets the tick
@@ -70,8 +78,8 @@ Broadcast discovery depends on local firewall and network broadcast rules.
    The server releases the slot immediately on receipt and replies. The
    client retries if the reply is lost. Heartbeat expiry covers abrupt exits.
 
-Both endpoints implement transport version 3. The hello carries a version
-range, and the server explicitly rejects ranges that exclude v3.
+Both endpoints implement transport version 4. The hello carries a version
+range, and the server explicitly rejects ranges that exclude v4.
 
 ## Prediction, rollback, and presentation
 
@@ -105,8 +113,8 @@ independent packet and message sequences in each direction.
 | Mode | Default channels | Delivery behavior |
 | --- | --- | --- |
 | Unreliable sequenced | 0, 3 | A newer message supersedes an older one, including any incomplete reassembly. The demo uses channel 0 for input and snapshots. |
-| Reliable ordered | 1, 4, 6 | Complete messages wait for preceding messages on the same channel. The demo uses channel 1 for resets. |
-| Reliable unordered | 2, 5, 7 | Each message is released as soon as it is complete. The demo uses channel 2 for the echo. |
+| Reliable ordered | 1, 4, 6 | Complete messages wait for preceding messages on the same channel. The demo uses these channels for resets, tags, and RPCs. |
+| Reliable unordered | 2, 5, 7 | Each message is released as soon as it is complete. The demo uses channel 2 for the echo and channel 5 for events. |
 
 Use `Link::queue` to enqueue a nonempty payload. It returns false for invalid
 input, a failed link, or a full reliable send queue. Call `Link::flush` regularly
@@ -128,14 +136,36 @@ a maximum message size of 18,784 bytes. A datagram is at most 1,200 bytes.
 The receiver validates fragment metadata and releases only complete messages.
 Reassembly state is bounded per channel and discarded with the link.
 
-## v3 datagram format
+## Entity replication
+
+`replication.hpp` provides a generic entity store, snapshot publisher and
+subscriber, an RPC router, and event codecs. Entities have stable IDs, numeric
+types, owner session IDs, 2D coordinates, and up to eight replicated signed
+32-bit variables keyed by one-byte IDs. The server authorizes demo marker
+mutations using the caller's session, and checks that transfer recipients are
+active and near the marker. Markers are destroyed when their current owner
+disconnects. Transferred markers stay with the new owner.
+
+The server publishes a separate world view for each client. A client always
+receives its own entities, plus entities within 240 pixels of its authoritative
+position. Entering interest creates a local replica. Leaving interest removes
+the replica until the entity re-enters. The same radius scopes live wave events.
+
+Late joiners get a full snapshot of their current view, including entity owners
+and variable values. Subsequent snapshots can encode changed fields and removals
+against a client-acknowledged baseline. The server sends a delta only when it
+is smaller than a full snapshot. A missing baseline triggers a full-state
+request, and the server also sends a full snapshot at least every two seconds.
+Live game events are delivered to connected recipients with no historical replay.
+
+## v4 datagram format
 
 All multi-byte integers are unsigned and big-endian.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 2 | ASCII magic `AN` |
-| 2 | 1 | Envelope version, `3` |
+| 2 | 1 | Envelope version, `4` |
 | 3 | 1 | Channel ID, 0–7 |
 | 4 | 4 | Session ID |
 | 8 | 1 | Flags, bit 0 for data and bit 1 for ACK fields |
@@ -147,13 +177,32 @@ All multi-byte integers are unsigned and big-endian.
 | 26 | 0–1,174 | Fragment payload |
 
 An ACK-only datagram has no payload and consumes no packet sequence.
-Movement and snapshot payloads start with ASCII `AN`, application payload
-version `2`, and a type byte.
+Client movement on channel 0 starts with ASCII `AN`, application payload
+version `2`, and type `1`. It carries one to eight consecutive commands,
+each with a 32-bit tick and one-byte direction mask. The server sends entity
+snapshots on channel 0 in the opposite direction. The snapshot header is
+ASCII `W`, a one-byte full/delta flag (0/1), the current tick, baseline tick,
+recipient ID (all 32-bit), server time in milliseconds (64-bit), and record
+count (16-bit). Each record contains a 32-bit entity ID and a field mask.
 
-| Type | Payload |
+| Mask | Field |
 | --- | --- |
-| 1 | One to eight consecutive commands, each with a 32-bit tick and one-byte direction mask |
-| 2 | 32-bit simulation tick, 32-bit recipient ID, 64-bit server time in milliseconds, one-byte player count, then per player a 32-bit ID and 32-bit X and Y coordinates in thousandths of a pixel |
+| 0 | Remove the entity from the replica |
+| 1 | 16-bit type |
+| 2 | 32-bit owner ID |
+| 4, 8 | 32-bit X and Y, respectively, in thousandths of a pixel in the demo |
+| 16 | Variable count (one byte), then a one-byte key and signed 32-bit value for each variable |
+
+Full snapshots and newly visible entities carry all fields. Delta records include
+only changed fields, in mask order. Channel 3 acknowledges a decoded snapshot
+with byte `1` and its 32-bit tick. Byte `0` requests a full snapshot.
+
+Ordered channel 6 carries RPCs and replies with a 16-bit method, 32-bit request
+ID, 32-bit entity ID, and up to 512 application bytes. The demo reserves methods
+1–4 for spawn, destroy, transfer, and set score. Replies include a one-byte
+success status. Channel 5 carries custom events with a 16-bit type, 32-bit
+sender ID, and up to 512 application bytes. The demo validates and relays wave
+events with the sender ID assigned by the server.
 
 The reset payload is byte `1`, and the unordered echo carries its bytes
 unchanged. Ordered channel 4 accepts a 32-bit historical view tick and

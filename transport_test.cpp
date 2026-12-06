@@ -1,5 +1,6 @@
 #include "transport.hpp"
 #include "simulation.hpp"
+#include "replication.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -111,7 +112,8 @@ void check_unreliable_fragments() {
 }
 
 void check_control_frames() {
-    const Control offer{ControlKind::offer, 0xfedcba9876543210ULL, 0, 1, 3, 35, 255, 60, 9};
+    const Control offer{ControlKind::offer, 0xfedcba9876543210ULL, 0, 1,
+                        transport_version, 35, 255, 60, 9};
     auto bytes = encode(offer);
     const auto decoded = decode_control(bytes);
     check(decoded && decoded->kind == offer.kind && decoded->nonce == offer.nonce &&
@@ -189,6 +191,79 @@ void check_synchronization_and_rendering() {
     check(!buffer.push({51, 1, {{1, 0, 0}}, 1050}, 770), "stale render state accepted");
 }
 
+void check_replication() {
+    EntityStore store;
+    const auto marker = store.spawn(2, 1, 400000, 300000).value();
+    check(!store.set(marker, 2, 1, -42) && !store.destroy(marker, 2) &&
+          !store.transfer(marker, 2, 3), "non-owner mutation succeeded");
+    check(store.set(marker, 1, 1, -42) && store.transfer(marker, 1, 2) &&
+          !store.set(marker, 1, 1, 7), "ownership transfer did not change authority");
+    check(in_interest(*store.find(marker), {2, 0, 0}, 240000) &&
+          !in_interest(*store.find(marker), {3, 0, 0}, 240000) &&
+          in_interest(*store.find(marker), {3, 400000, 300000}, 240000), "incorrect interest filtering");
+
+    const Entity self{1, 1, 1, 400000, 300000, {}};
+    WorldPublisher publisher;
+    WorldSubscriber client;
+    WorldFrame frame{1, 1, 50, {{1, self}, {marker, *store.find(marker)}}};
+    const auto full = publisher.publish(frame, 40);
+    check(full.at(1) == 0 && client.receive(full, 1) &&
+          client.latest()->entities.at(marker).variables.at(1) == -42, "full late-join state failed");
+    publisher.acknowledge(read(client.receipt(), 1, 4));
+
+    frame.tick = 2;
+    frame.entities.at(marker).variables[1] = 7;
+    const auto missed = publisher.publish(frame, 40);
+    frame.tick = 3;
+    frame.entities.at(1).x += 6000;
+    const auto delta = publisher.publish(frame, 40);
+    check(missed.at(1) == 1 && delta.at(1) == 1 && delta.size() < encode_world(frame).size() &&
+          client.receive(delta, 1) && client.latest()->entities.at(marker).variables.at(1) == 7 &&
+          client.latest()->entities.at(1).x == 406000, "lost delta prevented reconstruction");
+
+    WorldSubscriber recovered;
+    check(!recovered.receive(delta, 1) && recovered.receipt() == Bytes{0},
+          "missing baseline was not detected");
+    publisher.acknowledge(std::nullopt);
+    frame.tick = 4;
+    check(recovered.receive(publisher.publish(frame, 40), 1), "requested full state was not applied");
+
+    publisher.acknowledge(4);
+    frame.tick = 5;
+    frame.entities.erase(marker);
+    const auto removal = publisher.publish(frame, 40);
+    check(recovered.receive(removal, 1) && !recovered.latest()->entities.count(marker),
+          "removed or out-of-interest entity survived");
+    publisher.acknowledge(5);
+    frame.tick = 6;
+    frame.entities.emplace(marker, *store.find(marker));
+    check(recovered.receive(publisher.publish(frame, 40), 1) &&
+          recovered.latest()->entities.at(marker).owner == 2, "re-entering entity was not recreated");
+    auto truncated = encode_world(frame);
+    truncated.pop_back();
+    check(!decode_world(truncated, nullptr), "truncated world state was accepted");
+    store.disconnect(1);
+    check(store.find(marker) && store.destroy(marker, 2), "transferred entity was lost or could not be destroyed");
+}
+
+void check_game_messages() {
+    RpcRouter router;
+    check(router.add(9, [](std::uint32_t caller, const Rpc& request) {
+        return Rpc{request.method, request.request, caller, request.arguments};
+    }), "RPC handler registration failed");
+    const auto request = decode_rpc(encode_rpc({9, 51, 0, {4, 5}}));
+    check(request.has_value(), "RPC codec rejected a valid request");
+    const auto reply = decode_rpc(encode_rpc(router.invoke(7, *request)));
+    check(reply && reply->entity == 7 && reply->request == 51 && reply->arguments == Bytes({4, 5}),
+          "RPC dispatch did not preserve correlation or arguments");
+    check(!decode_rpc(encode_rpc({0, 1, 0, {}})) &&
+          !decode_event(encode_event({4, 1, Bytes(application_payload_limit + 1)})),
+          "invalid game payload accepted");
+    const auto event = decode_event(encode_event({4, 7, {42}}));
+    check(event && event->type == 4 && event->sender == 7 && event->payload == Bytes{42},
+          "event codec lost application data");
+}
+
 int main() {
     try {
         check_modes_and_retries();
@@ -197,6 +272,8 @@ int main() {
         check_control_frames();
         check_prediction_and_rollback();
         check_synchronization_and_rendering();
+        check_replication();
+        check_game_messages();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
