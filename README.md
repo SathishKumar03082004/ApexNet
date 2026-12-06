@@ -1,8 +1,8 @@
 # ApexNet
 
-ApexNet v2 is a C++17 UDP transport and authoritative 2D movement demo for
+ApexNet v3 is a C++17 UDP transport and authoritative 2D movement demo for
 Windows. It supports IPv4, IPv6, and dual-stack servers. The transport uses
-wire version 2. Both ends also need the connection handshake described below.
+wire version 3. Upgrade both endpoints for the new tick-based payloads.
 
 ## Build and run
 
@@ -21,12 +21,13 @@ In a second window, run the client.
 .\build\apexnet.exe client 127.0.0.1 45000
 ```
 
-Use WASD to move, Space to stop, **R** for an ordered reset to spawn, **U** for
-an unordered 2,500-byte echo, and Q to quit. The echo fragments in both
-directions. A star marks your player in the snapshots. Start another client
-to see both players. For an automated check, run
-`apexnet client 127.0.0.1 45000 3 2 verify`. It sends both reliable demo
-messages and checks for both replies.
+Use WASD to move, Space to stop, **R** to reset to spawn, **U** for an unordered
+2,500-byte echo, **F** to tag a nearby player, and Q to quit. A star marks your
+predicted position. The console also shows the remote view tick and estimated
+round-trip time. Start another client to see interpolation and try tagging a
+nearby player. For an automated check, run
+`apexnet client 127.0.0.1 45000 3 2 verify`. It checks the reset, fragmented echo,
+and historical tag response.
 
 The server defaults to 127.0.0.1, port 45000, 20 Hz, and 32 players. The fourth
 argument after `server` sets capacity from 1 to 255, and the third sets the tick
@@ -69,9 +70,31 @@ Broadcast discovery depends on local firewall and network broadcast rules.
    The server releases the slot immediately on receipt and replies. The
    client retries if the reply is lost. Heartbeat expiry covers abrupt exits.
 
-Both endpoints currently implement transport version 2. The hello carries a
-version range, and the server explicitly rejects ranges that exclude v2.
-Older ApexNet builds that sent input before a handshake need to be upgraded.
+Both endpoints implement transport version 3. The hello carries a version
+range, and the server explicitly rejects ranges that exclude v3.
+
+## Prediction, rollback, and presentation
+
+- The client simulates its own movement with the same fixed-point, fixed-tick
+  step as the server. It sends batches of up to eight pending tick commands.
+  When an authoritative snapshot arrives, the client restores its position
+  at that tick and replays later commands.
+- The server uses neutral input for a missing command. If the first valid
+  command for that tick arrives late, the server restores the preceding state
+  and replays that player's subsequent ticks. The rewind window is about
+  250 ms rounded up to a whole tick. Spawn resets act as checkpoints. The demo
+  has independent player movement, so rollback covers movement trajectories.
+  Interacting physics or gameplay systems would need their own saved state.
+- The client estimates server clock offset using heartbeat round-trip
+  midpoints. Snapshots carry server time for presentation. The remote view
+  starts two ticks behind and adds delay based on measured network jitter and
+  half the round-trip time. Remote positions interpolate between snapshots.
+  Past the newest snapshot, the client extrapolates velocity for at most
+  100 ms and then holds.
+- A tag asks the server to evaluate the positions at the remote view tick.
+  The server checks its bounded history, enforces a 56-pixel radius and a
+  per-player cooldown, and returns the nearest matching player or a miss.
+  Hit testing uses recorded state and leaves the live simulation untouched.
 
 ## Delivery and channels
 
@@ -105,14 +128,14 @@ a maximum message size of 18,784 bytes. A datagram is at most 1,200 bytes.
 The receiver validates fragment metadata and releases only complete messages.
 Reassembly state is bounded per channel and discarded with the link.
 
-## v2 datagram format
+## v3 datagram format
 
 All multi-byte integers are unsigned and big-endian.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 2 | ASCII magic `AN` |
-| 2 | 1 | Envelope version, `2` |
+| 2 | 1 | Envelope version, `3` |
 | 3 | 1 | Channel ID, 0–7 |
 | 4 | 4 | Session ID |
 | 8 | 1 | Flags, bit 0 for data and bit 1 for ACK fields |
@@ -124,9 +147,17 @@ All multi-byte integers are unsigned and big-endian.
 | 26 | 0–1,174 | Fragment payload |
 
 An ACK-only datagram has no payload and consumes no packet sequence.
-Movement and snapshots retain their application payload encoding in
-`apexnet.hpp`. The reset payload is byte `1`, and the unordered echo carries its
-bytes unchanged.
+Movement and snapshot payloads start with ASCII `AN`, application payload
+version `2`, and a type byte.
+
+| Type | Payload |
+| --- | --- |
+| 1 | One to eight consecutive commands, each with a 32-bit tick and one-byte direction mask |
+| 2 | 32-bit simulation tick, 32-bit recipient ID, 64-bit server time in milliseconds, one-byte player count, then per player a 32-bit ID and 32-bit X and Y coordinates in thousandths of a pixel |
+
+The reset payload is byte `1`, and the unordered echo carries its bytes
+unchanged. Ordered channel 4 accepts a 32-bit historical view tick and
+returns the same tick plus a 32-bit matching player ID. An ID of zero is a miss.
 
 ### Connection control datagrams
 
@@ -135,7 +166,9 @@ and a type byte. It then carries the attempt or discovery nonce (8 bytes),
 session ID (4), minimum and maximum transport versions (1 each), active
 players, capacity, and tick rate (2 each), and heartbeat probe number (4).
 Integers are big-endian. Discovery offers fill the player, capacity, and tick
-fields. Pong echoes the ping probe number.
+fields. Welcome includes the simulation tick rate. Pong echoes the ping probe
+number and repurposes the three 16-bit metadata fields as one 48-bit server
+timestamp in milliseconds.
 
 | Type | Meaning |
 | --- | --- |

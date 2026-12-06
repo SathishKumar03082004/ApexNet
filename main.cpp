@@ -3,6 +3,7 @@
 #include <conio.h>
 
 #include "transport.hpp"
+#include "simulation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,11 @@ constexpr auto handshake_interval = 300ms;
 constexpr std::uint8_t state_channel = 0;
 constexpr std::uint8_t reset_channel = 1;
 constexpr std::uint8_t test_channel = 2;
+constexpr std::uint8_t tag_channel = 4;
+
+double milliseconds(Clock::time_point time, Clock::time_point epoch) {
+    return std::chrono::duration<double, std::milli>(time - epoch).count();
+}
 
 struct Endpoint {
     sockaddr_storage storage{};
@@ -140,13 +146,11 @@ struct Peer {
     apexnet::Player player;
     std::uint64_t nonce;
     Clock::time_point last_heartbeat;
-    Clock::time_point last_input;
-    double x = 400;
-    double y = 300;
-    std::uint8_t direction = 0;
+    apexnet::MovementHistory movement{};
     apexnet::Link link{};
     bool session_confirmed = false;
     std::optional<std::uint32_t> last_probe;
+    Clock::time_point next_tag{};
 };
 
 std::uint64_t new_nonce() {
@@ -231,7 +235,8 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     std::uint32_t next_id = std::random_device{}();
     std::uint64_t issued_sessions = 0;
     std::uint32_t tick = 0;
-    auto next_tick = Clock::now();
+    const auto epoch = Clock::now();
+    auto next_tick = epoch;
     for (;;) {
         const auto now = Clock::now();
         peers.erase(std::remove_if(peers.begin(), peers.end(), [&](const Peer& peer) {
@@ -256,6 +261,11 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                         message.capacity = static_cast<std::uint16_t>(capacity);
                         message.tick_rate = static_cast<std::uint16_t>(tick_rate);
                     }
+                    if (kind == Kind::welcome)
+                        message.tick_rate = static_cast<std::uint16_t>(tick_rate);
+                    if (kind == Kind::pong)
+                        apexnet::set_clock_stamp(message, static_cast<std::uint64_t>(
+                            milliseconds(Clock::now(), epoch)));
                     message.probe = control->probe;
                     socket.send(apexnet::encode(message), source);
                 };
@@ -281,13 +291,15 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                         if (++next_id == 0)
                             ++next_id;
                         ++issued_sessions;
-                        peers.push_back({source, {next_id, 400, 300}, control->nonce, now, now});
+                        peers.push_back({source, apexnet::spawn(next_id), control->nonce, now});
                         reply(Kind::welcome, next_id);
                     }
                     break;
                 case Kind::ping:
                     if (matches && apexnet::compatible(*control)) {
                         if (!peer->last_probe || apexnet::newer(control->probe, *peer->last_probe)) {
+                            if (!peer->session_confirmed)
+                                peer->movement.reset(tick, peer->player);
                             peer->last_probe = control->probe;
                             peer->last_heartbeat = now;
                             peer->session_confirmed = true;
@@ -312,34 +324,51 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                 continue;
             for (auto& message : peer->link.receive(std::move(*packet))) {
                 if (message.channel == state_channel) {
-                    if (const auto input = apexnet::decode_input(message.payload)) {
-                        peer->direction = input->direction;
-                        peer->last_input = now;
-                    }
+                    if (const auto inputs = apexnet::decode_inputs(message.payload))
+                        for (const auto& input : *inputs)
+                            peer->movement.submit(input, tick_rate);
                 } else if (message.channel == reset_channel && message.payload == apexnet::Bytes{1}) {
-                    peer->x = 400;
-                    peer->y = 300;
+                    peer->movement.teleport(apexnet::spawn(peer->player.id));
                     peer->link.queue(reset_channel, {1});
                 } else if (message.channel == test_channel && message.payload.size() == 2500) {
                     peer->link.queue(test_channel, std::move(message.payload));
+                } else if (message.channel == tag_channel && message.payload.size() == 4 &&
+                           now >= peer->next_tag) {
+                    peer->next_tag = now + 200ms;
+                    const auto view_tick = apexnet::read(message.payload, 0, 4);
+                    std::uint32_t target = 0;
+                    std::uint64_t best = 56000ULL * 56000;
+                    if (tick - view_tick <= apexnet::rollback_window(tick_rate) + 1) {
+                        if (const auto* player = peer->movement.at(view_tick)) {
+                            for (const auto& other : peers) {
+                                if (!other.session_confirmed || other.player.id == player->id)
+                                    continue;
+                                if (const auto* historical = other.movement.at(view_tick)) {
+                                    const auto distance = apexnet::distance_squared(*player, *historical);
+                                    if (distance <= best) {
+                                        target = historical->id;
+                                        best = distance;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    apexnet::Bytes result;
+                    apexnet::append(result, view_tick, 4);
+                    apexnet::append(result, target, 4);
+                    peer->link.queue(tag_channel, std::move(result));
                 }
             }
         }
 
         if (now >= next_tick) {
-            apexnet::Snapshot snapshot{++tick, 0, {}};
+            apexnet::Snapshot snapshot{++tick, 0, {},
+                static_cast<std::uint64_t>(milliseconds(now, epoch))};
             for (auto& peer : peers) {
                 if (!peer.session_confirmed)
                     continue;
-                const unsigned direction = now - peer.last_input < 250ms ? peer.direction : 0;
-                const int dx = ((direction & 2) != 0) - ((direction & 1) != 0);
-                const int dy = ((direction & 8) != 0) - ((direction & 4) != 0);
-                const double speed = (dx && dy ? 80.0 : 120.0) / tick_rate;
-                peer.x = std::clamp(peer.x + dx * speed, 0.0, 799.0);
-                peer.y = std::clamp(peer.y + dy * speed, 0.0, 599.0);
-                peer.player.x = static_cast<std::uint16_t>(peer.x);
-                peer.player.y = static_cast<std::uint16_t>(peer.y);
-                snapshot.players.push_back(peer.player);
+                peer.movement.advance(tick, tick_rate);
+                snapshot.players.push_back(peer.movement.latest());
             }
             for (auto& peer : peers) {
                 if (!peer.session_confirmed)
@@ -367,7 +396,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     socket.nonblocking();
 
     if (duration == 0)
-        std::cout << "WASD moves, Space stops, R resets, U sends a fragmented test, Q quits." << std::endl;
+        std::cout << "WASD moves, Space stops, F tags a nearby player, R resets, U tests echo, Q quits."
+                  << std::endl;
     using Kind = apexnet::ControlKind;
     const auto start = Clock::now();
     auto last_heartbeat = start;
@@ -383,7 +413,15 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     bool saw_snapshot = false;
     bool reported_full = false;
     bool quitting = false;
-    std::uint32_t sequence = 0;
+    unsigned tick_rate = 20;
+    apexnet::ServerClock server_clock;
+    apexnet::Prediction prediction;
+    apexnet::InterpolationBuffer interpolation;
+    double probe_sent = 0;
+    double view_time = 0;
+    bool tag_requested = false;
+    bool tag_sent = false;
+    bool tag_confirmed = false;
     bool reset_sent = false;
     bool echo_sent = false;
     bool reset_confirmed = false;
@@ -400,6 +438,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 case 'w': direction = 4; break;
                 case 's': direction = 8; break;
                 case ' ': direction = 0; break;
+                case 'f': tag_requested = true; break;
                 case 'r':
                     if (!connected)
                         std::cout << "Waiting for the server." << std::endl;
@@ -420,10 +459,6 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
         }
         if (quitting)
             break;
-        if (connected && now >= next_input) {
-            link.queue(state_channel, apexnet::encode(apexnet::Input{++sequence, direction}));
-            next_input = now + client_interval;
-        }
         for (int i = 0; i < 256; ++i) {
             Endpoint source;
             const auto bytes = socket.receive(source);
@@ -441,8 +476,9 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     reported_full = true;
                 }
                 if (control->kind == Kind::welcome && session == 0 && control->session != 0 &&
-                    apexnet::compatible(*control)) {
+                    apexnet::compatible(*control) && control->tick_rate >= 1 && control->tick_rate <= 120) {
                     session = control->session;
+                    tick_rate = control->tick_rate;
                     last_heartbeat = now;
                     next_control = now;
                 }
@@ -451,6 +487,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     (!last_pong || apexnet::newer(control->probe, *last_pong))) {
                     last_pong = control->probe;
                     last_heartbeat = now;
+                    server_clock.observe(probe_sent, milliseconds(now, start),
+                                         static_cast<double>(apexnet::clock_stamp(*control)));
                     if (!connected)
                         std::cout << "Connected. Session " << session << '.' << std::endl;
                     connected = true;
@@ -467,19 +505,19 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 } else if (message.channel == test_channel && message.payload == echo) {
                     echo_confirmed = true;
                     std::cout << "Unordered fragmented echo confirmed." << std::endl;
+                } else if (message.channel == tag_channel && message.payload.size() == 8) {
+                    const auto target = apexnet::read(message.payload, 4, 4);
+                    tag_confirmed = true;
+                    std::cout << "Historical tag at tick " << apexnet::read(message.payload, 0, 4)
+                              << (target ? " reached player " + std::to_string(target) : " missed")
+                              << '.' << std::endl;
                 } else if (message.channel == state_channel) {
-                    if (const auto snapshot = apexnet::decode_snapshot(message.payload);
-                        snapshot && snapshot->recipient == session) {
+                    auto snapshot = apexnet::decode_snapshot(message.payload);
+                    if (snapshot && snapshot->recipient == session &&
+                        interpolation.push(std::move(*snapshot), milliseconds(now, start))) {
                         saw_snapshot = true;
-                        if (now >= next_print) {
-                            std::cout << "Tick " << snapshot->tick << " | " << snapshot->players.size()
-                                      << " player(s)";
-                            for (const auto& player : snapshot->players)
-                                std::cout << " | " << player.id << (player.id == session ? "*" : "")
-                                          << " (" << player.x << ", " << player.y << ')';
-                            std::cout << std::endl;
-                            next_print = now + 250ms;
-                        }
+                        const auto& latest = interpolation.latest();
+                        prediction.reconcile(latest.tick, *apexnet::find_player(latest, session), tick_rate);
                     }
                 }
             }
@@ -495,13 +533,20 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             reported_full = false;
             reset_sent = reset_confirmed = false;
             echo_sent = echo_confirmed = false;
+            tag_requested = tag_sent = tag_confirmed = false;
             link = apexnet::Link{};
+            server_clock = apexnet::ServerClock{};
+            prediction = apexnet::Prediction{};
+            interpolation = apexnet::InterpolationBuffer{};
+            view_time = 0;
             next_control = now;
         }
         if (now >= next_control) {
             apexnet::Control control{session == 0 ? Kind::hello : Kind::ping, nonce, session};
-            if (session != 0)
+            if (session != 0) {
                 control.probe = ++probe;
+                probe_sent = milliseconds(now, start);
+            }
             socket.send(apexnet::encode(control), server);
             next_control = now + (session == 0 ? handshake_interval : heartbeat_interval);
         }
@@ -510,6 +555,43 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 reset_sent = link.queue(reset_channel, {1});
             if (exercise_reliable && !echo_sent)
                 echo_sent = link.queue(test_channel, echo);
+            if (!interpolation.empty()) {
+                const auto& latest = interpolation.latest();
+                const double server_now = server_clock.server_time(milliseconds(now, start));
+                const double ahead = (server_now - static_cast<double>(latest.time_ms) +
+                                      server_clock.rtt() / 2) * tick_rate / 1000.0;
+                const auto lead = static_cast<unsigned>(std::clamp(std::floor(ahead) + 1,
+                    1.0, double(apexnet::prediction_limit)));
+                prediction.advance(lead, direction, tick_rate);
+                if (now >= next_input) {
+                    link.queue(state_channel, apexnet::encode_inputs(prediction.pending()));
+                    next_input = now + client_interval;
+                }
+                if (now >= next_print || tag_requested || (exercise_reliable && !tag_sent)) {
+                    view_time = std::max(view_time,
+                        server_now - interpolation.delay(tick_rate, server_clock.rtt()));
+                    const auto render = interpolation.sample(view_time);
+                    if (tag_requested || (exercise_reliable && !tag_sent)) {
+                        apexnet::Bytes request;
+                        apexnet::append(request, render.tick, 4);
+                        tag_sent = link.queue(tag_channel, std::move(request));
+                        tag_requested = false;
+                    }
+                    if (now >= next_print) {
+                        const auto& self = prediction.player();
+                        std::cout << "Tick " << latest.tick << " | " << self.id << "* ("
+                                  << self.x / 1000.0 << ", " << self.y / 1000.0 << ") | view "
+                                  << render.tick << " | RTT " << static_cast<unsigned>(server_clock.rtt())
+                                  << " ms";
+                        for (const auto& player : render.players)
+                            if (player.id != session)
+                                std::cout << " | " << player.id << " (" << player.x / 1000.0
+                                          << ", " << player.y / 1000.0 << ')';
+                        std::cout << std::endl;
+                        next_print = now + 250ms;
+                    }
+                }
+            }
             link.flush(now, session, [&](const auto& bytes) { socket.send(bytes, server); });
         }
         std::this_thread::sleep_until(now + 5ms);
@@ -537,8 +619,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     }
     if (!quitting && !saw_snapshot)
         throw std::runtime_error("No snapshot received before the client ended");
-    if (exercise_reliable && !(reset_confirmed && echo_confirmed))
-        throw std::runtime_error("Reliable demo did not receive both confirmations");
+    if (exercise_reliable && !(reset_confirmed && echo_confirmed && tag_confirmed))
+        throw std::runtime_error("Demo did not receive all three confirmations");
 }
 
 unsigned number(std::string_view value, unsigned min, unsigned max) {

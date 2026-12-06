@@ -5,7 +5,7 @@
 namespace apexnet {
 
 inline constexpr std::uint8_t control_version = 1;
-inline constexpr std::uint8_t transport_version = 2;
+inline constexpr std::uint8_t transport_version = 3;
 
 enum class ControlKind : std::uint8_t {
     hello = 1, welcome, ping, pong, disconnect, disconnected, incompatible, full,
@@ -26,6 +26,18 @@ struct Control {
 
 inline bool compatible(const Control& control) {
     return control.minimum <= transport_version && transport_version <= control.maximum;
+}
+
+// Pong has no discovery metadata. Its three metadata fields carry server time.
+inline void set_clock_stamp(Control& control, std::uint64_t time_ms) {
+    control.players = static_cast<std::uint16_t>(time_ms >> 32);
+    control.capacity = static_cast<std::uint16_t>(time_ms >> 16);
+    control.tick_rate = static_cast<std::uint16_t>(time_ms);
+}
+
+inline std::uint64_t clock_stamp(const Control& control) {
+    return (static_cast<std::uint64_t>(control.players) << 32) |
+           (static_cast<std::uint64_t>(control.capacity) << 16) | control.tick_rate;
 }
 
 inline Bytes encode(const Control& control) {

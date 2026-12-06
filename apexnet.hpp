@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -8,25 +9,26 @@ namespace apexnet {
 
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::size_t max_players = 255;
-constexpr std::uint8_t version = 1;
+constexpr std::uint8_t version = 2;
 enum class Kind : std::uint8_t { input = 1, snapshot = 2 };
 
 struct Input {
-    std::uint32_t sequence;
+    std::uint32_t tick;
     std::uint8_t direction;
 };
 
-// Position is measured in pixels within the demo arena.
+// Position is measured in thousandths of a pixel.
 struct Player {
     std::uint32_t id;
-    std::uint16_t x;
-    std::uint16_t y;
+    std::uint32_t x;
+    std::uint32_t y;
 };
 
 struct Snapshot {
     std::uint32_t tick;
     std::uint32_t recipient;
     std::vector<Player> players;
+    std::uint64_t time_ms = 0;
 };
 
 inline bool newer(std::uint32_t candidate, std::uint32_t previous) {
@@ -55,17 +57,31 @@ inline bool has_header(const Bytes& bytes, Kind kind) {
         && bytes[2] == version && bytes[3] == static_cast<std::uint8_t>(kind);
 }
 
-inline Bytes encode(Input input) {
+inline Bytes encode_inputs(const std::vector<Input>& inputs) {
+    if (inputs.empty() || inputs.size() > 8)
+        return {};
     auto bytes = header(Kind::input);
-    append(bytes, input.sequence, 4);
-    bytes.push_back(input.direction);
+    for (const auto& input : inputs) {
+        append(bytes, input.tick, 4);
+        bytes.push_back(input.direction);
+    }
     return bytes;
 }
 
-inline std::optional<Input> decode_input(const Bytes& bytes) {
-    if (bytes.size() != 9 || !has_header(bytes, Kind::input) || bytes[8] > 15)
+inline std::optional<std::vector<Input>> decode_inputs(const Bytes& bytes) {
+    if (bytes.size() < 9 || bytes.size() > 44 || (bytes.size() - 4) % 5 != 0 ||
+        !has_header(bytes, Kind::input))
         return std::nullopt;
-    return Input{read(bytes, 4, 4), bytes[8]};
+    std::vector<Input> inputs;
+    for (std::size_t offset = 4; offset < bytes.size(); offset += 5) {
+        if (bytes[offset + 4] > 15)
+            return std::nullopt;
+        const auto tick = read(bytes, offset, 4);
+        if (!inputs.empty() && tick != inputs.back().tick + 1)
+            return std::nullopt;
+        inputs.push_back({tick, bytes[offset + 4]});
+    }
+    return inputs;
 }
 
 inline Bytes encode(const Snapshot& snapshot) {
@@ -74,27 +90,33 @@ inline Bytes encode(const Snapshot& snapshot) {
     auto bytes = header(Kind::snapshot);
     append(bytes, snapshot.tick, 4);
     append(bytes, snapshot.recipient, 4);
+    append(bytes, static_cast<std::uint32_t>(snapshot.time_ms >> 32), 4);
+    append(bytes, static_cast<std::uint32_t>(snapshot.time_ms), 4);
     bytes.push_back(static_cast<std::uint8_t>(snapshot.players.size()));
     for (const auto& player : snapshot.players) {
         append(bytes, player.id, 4);
-        append(bytes, player.x, 2);
-        append(bytes, player.y, 2);
+        append(bytes, player.x, 4);
+        append(bytes, player.y, 4);
     }
     return bytes;
 }
 
 inline std::optional<Snapshot> decode_snapshot(const Bytes& bytes) {
-    if (bytes.size() < 13 || !has_header(bytes, Kind::snapshot))
+    if (bytes.size() < 21 || !has_header(bytes, Kind::snapshot))
         return std::nullopt;
-    const std::size_t count = bytes[12];
-    if (count == 0 || count > max_players || bytes.size() != 13 + count * 8)
+    const std::size_t count = bytes[20];
+    if (count == 0 || bytes.size() != 21 + count * 12)
         return std::nullopt;
-    Snapshot snapshot{read(bytes, 4, 4), read(bytes, 8, 4), {}};
+    Snapshot snapshot{read(bytes, 4, 4), read(bytes, 8, 4), {},
+        (static_cast<std::uint64_t>(read(bytes, 12, 4)) << 32) | read(bytes, 16, 4)};
     bool has_recipient = false;
-    for (std::size_t i = 13; i < bytes.size(); i += 8) {
+    for (std::size_t i = 21; i < bytes.size(); i += 12) {
         const auto id = read(bytes, i, 4);
-        snapshot.players.push_back({id, static_cast<std::uint16_t>(read(bytes, i + 4, 2)),
-                                    static_cast<std::uint16_t>(read(bytes, i + 6, 2))});
+        const auto x = read(bytes, i + 4, 4);
+        const auto y = read(bytes, i + 8, 4);
+        if (x > 799000 || y > 599000)
+            return std::nullopt;
+        snapshot.players.push_back({id, x, y});
         has_recipient |= id == snapshot.recipient;
     }
     if (!has_recipient)

@@ -1,4 +1,5 @@
 #include "transport.hpp"
+#include "simulation.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -117,9 +118,10 @@ void check_control_frames() {
           decoded->players == 35 && decoded->capacity == 255 && decoded->tick_rate == 60 &&
           decoded->probe == 9 && compatible(*decoded), "control frame round trip failed");
 
-    bytes[16] = 3;
+    bytes[16] = transport_version + 1;
+    bytes[17] = transport_version + 1;
     check(!compatible(decode_control(bytes).value()), "unsupported version range accepted");
-    bytes[16] = 4;
+    bytes[16] = transport_version + 2;
     check(!decode_control(bytes), "inverted version range accepted");
     bytes.pop_back();
     check(!decode_control(bytes), "truncated control frame accepted");
@@ -132,12 +134,69 @@ void check_control_frames() {
           "maximum-capacity snapshot failed to round trip");
 }
 
+void check_prediction_and_rollback() {
+    const auto original = spawn(1);
+    Prediction client;
+    client.reconcile(100, original, 20);
+    client.advance(2, 2, 20);
+    check(client.player().x == 412000 && client.pending().size() == 2, "local input was not predicted");
+    client.reconcile(101, original, 20);
+    check(client.player().x == 406000 && client.pending().size() == 1 &&
+          client.pending().front().tick == 102, "prediction was not reconciled and replayed");
+    const auto batch = decode_inputs(encode_inputs(client.pending()));
+    check(batch && batch->front().tick == 102 && batch->front().direction == 2, "input batch round trip");
+    check(!decode_inputs(encode_inputs({{100, 0}, {102, 1}})), "non-contiguous input accepted");
+
+    MovementHistory server;
+    server.reset(100, original);
+    server.submit({102, 8}, 20);
+    server.advance(101, 20);
+    server.advance(102, 20);
+    check(server.latest().x == 400000 && server.latest().y == 306000, "server simulated wrong inputs");
+    check(server.submit({101, 2}, 20) && server.latest().x == 406000 &&
+          server.latest().y == 306000 && server.at(101)->x == 406000,
+          "late input did not roll back and replay subsequent state");
+    check(!server.submit({101, 1}, 20), "duplicate overwrote accepted input");
+    for (unsigned tick = 103; tick <= 110; ++tick)
+        server.advance(tick, 20);
+    check(!server.at(101) && !server.submit({101, 1}, 20), "rollback window failed to expire");
+    server.advance(111, 20);
+    server.teleport(original);
+    check(server.submit({109, 2}, 20) && server.at(109)->x > 406000 &&
+          server.latest().x == original.x, "rollback overwrote a spawn reset");
+}
+
+void check_synchronization_and_rendering() {
+    ServerClock clock;
+    check(clock.observe(100, 140, 620) && clock.rtt() == 40 &&
+          clock.server_time(150) == 650 && !clock.observe(160, 159, 0),
+          "clock synchronization sample failed");
+    Control pong{ControlKind::pong, 123, 1};
+    set_clock_stamp(pong, 0x123456789abULL);
+    check(clock_stamp(decode_control(encode(pong)).value()) == 0x123456789abULL,
+          "clock stamp was truncated");
+
+    InterpolationBuffer buffer;
+    check(buffer.push({50, 1, {{1, 100000, 100000}}, 1000}, 600) &&
+          buffer.push({51, 1, {{1, 106000, 100000}}, 1050}, 650),
+          "snapshot buffer rejected fresh state");
+    check(buffer.sample(1025).players.front().x == 103000, "interpolation midpoint mismatch");
+    check(buffer.sample(1100).players.front().x == 112000 &&
+          buffer.sample(3000).players.front().x == 118000, "extrapolation was not bounded");
+    const auto initial_delay = buffer.delay(20, 40);
+    check(buffer.push({52, 1, {{1, 112000, 100000}}, 1100}, 750) &&
+          buffer.delay(20, 40) > initial_delay, "buffer did not adapt to jitter");
+    check(!buffer.push({51, 1, {{1, 0, 0}}, 1050}, 770), "stale render state accepted");
+}
+
 int main() {
     try {
         check_modes_and_retries();
         check_window_and_limits();
         check_unreliable_fragments();
         check_control_frames();
+        check_prediction_and_rollback();
+        check_synchronization_and_rendering();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
