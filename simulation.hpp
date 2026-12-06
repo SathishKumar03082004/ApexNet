@@ -183,9 +183,11 @@ public:
             const auto& previous = frames_.back();
             if (!newer(snapshot.tick, previous.tick) || snapshot.time_ms < previous.time_ms)
                 return false;
-            const double variation = std::abs((received - last_arrival_) -
-                static_cast<double>(snapshot.time_ms - previous.time_ms));
+            const double period = static_cast<double>(snapshot.time_ms - previous.time_ms);
+            const double variation = std::abs((received - last_arrival_) - period);
             jitter_ += 0.125 * (std::min(variation, 500.0) - jitter_);
+            if (period > 0)
+                period_ms_ = period_ms_ ? 0.875 * *period_ms_ + 0.125 * period : period;
         }
         last_arrival_ = received;
         frames_.push_back(std::move(snapshot));
@@ -198,7 +200,9 @@ public:
     const Snapshot& latest() const { return frames_.back(); }
 
     double delay(unsigned rate, double rtt) const {
-        return 2000.0 / rate + std::min(250.0, 3 * jitter_ + rtt / 2);
+        const double tick_ms = 1000.0 / rate;
+        const auto cadence = std::clamp(period_ms_.value_or(tick_ms), tick_ms, std::max(tick_ms, 250.0));
+        return 2 * cadence + std::min(250.0, 3 * jitter_ + rtt / 2);
     }
 
     Snapshot sample(double time) const {
@@ -241,6 +245,7 @@ private:
     std::deque<Snapshot> frames_;
     double last_arrival_ = 0;
     double jitter_ = 0;
+    std::optional<double> period_ms_;
 };
 
 inline std::uint64_t distance_squared(const Player& first, const Player& second) {

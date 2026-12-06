@@ -1,8 +1,8 @@
 # ApexNet
 
-ApexNet v6 is a C++17 UDP transport and authoritative 2D movement demo for
+ApexNet v7 is a C++17 UDP transport and authoritative 2D movement demo for
 Windows. It supports IPv4, IPv6, and dual-stack servers. The transport uses
-wire version 6. Upgrade both endpoints for authenticated connections.
+wire version 7. Upgrade both endpoints for paced batches and compact snapshots.
 
 ## Build and run
 
@@ -151,8 +151,8 @@ Broadcast discovery depends on local firewall and network broadcast rules.
    server releases the slot and destroys that player's remaining entities.
    Recovery state is in memory and lasts while the dedicated server runs.
 
-Both endpoints implement transport version 6. An authenticated hello that
-excludes v6 receives an authenticated incompatibility response.
+Both endpoints implement transport version 7. An authenticated hello that
+excludes v7 receives an authenticated incompatibility response.
 
 ## Prediction, rollback, and presentation
 
@@ -168,7 +168,7 @@ excludes v6 receives an authenticated incompatibility response.
   Interacting physics or gameplay systems would need their own saved state.
 - The client estimates server clock offset using heartbeat round-trip
   midpoints. Snapshots carry server time for presentation. The remote view
-  starts two ticks behind and adds delay based on measured network jitter and
+  uses two observed snapshot intervals plus an allowance for jitter and
   half the round-trip time. Remote positions interpolate between snapshots.
   Past the newest snapshot, the client extrapolates velocity for at most
   100 ms and then holds.
@@ -204,8 +204,8 @@ sends reliable application replies to confirm a reset or echo. If any packet
 remains unacknowledged for five seconds, the link fails. A timeout leaves the
 remote application outcome unconfirmed.
 
-Messages are split into up to 16 fragments of 1,147 payload bytes each, for
-a maximum message size of 18,352 bytes. An encrypted datagram is at most
+Messages are split into up to 16 fragments of 1,129 payload bytes each, for
+a maximum message size of 18,064 bytes. An encrypted datagram is at most
 1,200 bytes.
 The receiver validates fragment metadata and releases only complete messages.
 Reassembly state is bounded per channel and discarded with the link.
@@ -232,7 +232,35 @@ is smaller than a full snapshot. A missing baseline triggers a full-state
 request, and the server also sends a full snapshot at least every two seconds.
 Live game events are delivered to connected recipients with no historical replay.
 
-## v6 datagram format
+## Bandwidth and packet processing
+
+Set `APEXNET_BANDWIDTH_KIB` on either endpoint to cap its paced game traffic at
+8–1,024 KiB/s per peer. The default is 128 KiB/s. The token bucket measures
+encrypted UDP payload bytes. Handshakes, heartbeats, and direct peer waves use
+their own paths. ACKs have a small reserve so data traffic cannot block delivery
+feedback.
+
+The sender packs multiple transport frames into one encrypted datagram when
+they fit. ACKs go first, then RPCs, reset and tag messages, state receipts,
+movement and snapshots, events, and bulk echo traffic. If the budget runs out,
+reliable messages and partially sent fragments wait for capacity. New
+unreliable snapshots replace older snapshots that haven't started sending.
+
+The sender estimates RTT and loss from batch acknowledgments. It raises its
+send target gradually after healthy feedback and reduces it when batches are
+lost or RTT stays above the path baseline. The client adapts its input send
+rate, and the server chooses a snapshot frequency per peer using that peer's
+send budget and recent snapshot sizes. The configured simulation tick rate
+stays fixed. The client console shows the current send target.
+
+Set `APEXNET_PACKET_THREADS` on the dedicated server to 1–8. It defaults to up
+to four threads based on hardware concurrency. Snapshot encoding and outbound
+packet batching and encryption run across peers in parallel. The simulation
+and inbound application dispatch stay ordered on the main thread. Each packet
+thread reuses pooled plaintext and encrypted buffers. The socket also reuses
+its receive buffers.
+
+## v7 datagram format
 
 Encrypted packets use ASCII `AS`, one byte of security framing version
 (`1`), and an eight-byte big-endian counter. The 11-byte header is
@@ -241,12 +269,20 @@ GCM tag. The GCM nonce is four zero bytes followed by the counter. Counters
 are scoped to a key and direction. Transport retransmissions are wrapped
 with fresh encryption counters.
 
+The plaintext of an encrypted game datagram starts with ASCII `AT`, batch
+version `1`, and a flags byte (bit 0 data, bit 1 ACK). It then carries a
+32-bit batch sequence, latest acknowledged sequence, and 32-bit selective
+ACK mask. A data batch follows that header with one or more inner frames,
+each prefixed by a 16-bit byte length. An ACK-only batch consumes no sequence.
+Batch ACKs drive congestion control. The channel's own ACKs still govern
+reliable delivery.
+
 All multi-byte integers are unsigned and big-endian.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 2 | ASCII magic `AN` |
-| 2 | 1 | Inner transport version, `6` |
+| 2 | 1 | Inner transport version, `7` |
 | 3 | 1 | Channel ID, 0–7 |
 | 4 | 4 | Session ID |
 | 8 | 1 | Flags, bit 0 for data and bit 1 for ACK fields |
@@ -255,24 +291,28 @@ All multi-byte integers are unsigned and big-endian.
 | 17 | 4 | Previous ACKs, bit 0 for ACK minus 1 through bit 31 for ACK minus 32 |
 | 21 | 4 | Message sequence |
 | 25 | 1 | Fragment count minus one in the high nibble, fragment index in the low nibble |
-| 26 | 0–1,147 | Fragment payload |
+| 26 | 0–1,129 | Fragment payload |
 
 An ACK-only datagram has no payload and consumes no packet sequence.
 Client movement on channel 0 starts with ASCII `AN`, application payload
 version `2`, and type `1`. It carries one to eight consecutive commands,
 each with a 32-bit tick and one-byte direction mask. The server sends entity
 snapshots on channel 0 in the opposite direction. The snapshot header is
-ASCII `W`, a one-byte full/delta flag (0/1), the current tick, baseline tick,
+ASCII `W`, a flags byte (bit 0 delta, bit 1 fixed-width fallback), the current tick, baseline tick,
 recipient ID (all 32-bit), server time in milliseconds (64-bit), and record
-count (16-bit). Each record contains a 32-bit entity ID and a field mask.
+count (16-bit). Records are sorted by entity ID. Each starts with the ID
+difference from the previous record, then a five-bit field mask. Packed
+fields are written least significant bit first. Compact numeric fields use
+unsigned base-128 varints and signed values use ZigZag. Fixed-width fallback
+uses 32-bit numeric fields and a 16-bit type.
 
 | Mask | Field |
 | --- | --- |
 | 0 | Remove the entity from the replica |
-| 1 | 16-bit type |
-| 2 | 32-bit owner ID |
-| 4, 8 | 32-bit X and Y, respectively, in thousandths of a pixel in the demo |
-| 16 | Variable count (one byte), then a one-byte key and signed 32-bit value for each variable |
+| 1 | Entity type |
+| 2 | Owner ID |
+| 4, 8 | X and Y in thousandths of a pixel in the demo, or ZigZag changes from the baseline |
+| 16 | Four-bit variable count, then an eight-bit key and ZigZag value for each variable |
 
 Full snapshots and newly visible entities carry all fields. Delta records include
 only changed fields, in mask order. Channel 3 acknowledges a decoded snapshot

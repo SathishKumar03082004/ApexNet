@@ -7,6 +7,8 @@
 #include "replication.hpp"
 #include "lobby.hpp"
 #include "authentication.hpp"
+#include "pacing.hpp"
+#include "packet_workers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +31,6 @@ namespace {
 
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-constexpr auto client_interval = 20ms;
 constexpr auto idle_timeout = 5s;
 constexpr auto heartbeat_interval = 1s;
 constexpr auto handshake_interval = 300ms;
@@ -95,19 +96,22 @@ struct UdpSocket {
             socket_error("bind");
     }
 
-    std::optional<apexnet::Bytes> receive(Endpoint& source) const {
-        std::array<std::uint8_t, apexnet::datagram_limit + apexnet::security_overhead> buffer{};
-        const int size = recvfrom(handle, reinterpret_cast<char*>(buffer.data()),
-                                  static_cast<int>(buffer.size()), 0,
+    const apexnet::Bytes* receive(Endpoint& source) {
+        const int size = recvfrom(handle, reinterpret_cast<char*>(receive_scratch.data()),
+                                  static_cast<int>(receive_scratch.size()), 0,
                                   source.address(), &source.size);
-        if (size >= 0)
-            return apexnet::Bytes(buffer.begin(), buffer.begin() + size);
+        if (size >= 0) {
+            receive_buffer.assign(receive_scratch.begin(), receive_scratch.begin() + size);
+            return &receive_buffer;
+        }
         const int error = WSAGetLastError();
         if (error == WSAEWOULDBLOCK)
-            return std::nullopt;
+            return nullptr;
         // Windows can report an oversized datagram or an ICMP port-unreachable here.
-        if (error == WSAEMSGSIZE || error == WSAECONNRESET)
-            return apexnet::Bytes{};
+        if (error == WSAEMSGSIZE || error == WSAECONNRESET) {
+            receive_buffer.clear();
+            return &receive_buffer;
+        }
         socket_error("recvfrom");
     }
 
@@ -123,6 +127,10 @@ struct UdpSocket {
                 socket_error("sendto");
         }
     }
+
+private:
+    std::array<std::uint8_t, apexnet::udp_payload_limit> receive_scratch;
+    apexnet::Bytes receive_buffer;
 };
 
 Endpoint endpoint(const char* ip, std::uint16_t port) {
@@ -352,6 +360,9 @@ struct Peer {
     apexnet::Bytes auth_context;
     std::optional<apexnet::SecureChannel> crypto;
     apexnet::PacketBudget action_budget;
+    apexnet::PacketPacer pacer{};
+    double snapshot_credit = 1;
+    double snapshot_wire_bytes = 0;
 };
 
 apexnet::Bytes encode_status(const apexnet::Lobby& lobby, const Peer& viewer,
@@ -459,6 +470,26 @@ bool parse_number(std::string_view text, Number& value) {
         return false;
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
     return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+}
+
+unsigned setting(const char* name, unsigned default_value, unsigned min, unsigned max) {
+    const auto* raw = std::getenv(name);
+    if (!raw || !*raw)
+        return default_value;
+    unsigned value = 0;
+    if (!parse_number(raw, value) || value < min || value > max)
+        throw std::runtime_error(std::string("Invalid setting ") + name);
+    return value;
+}
+
+void flush_encrypted(const UdpSocket& socket, const Endpoint& destination,
+                     apexnet::SecureChannel& crypto, apexnet::PacketPacer& pacer,
+                     apexnet::Link& link, Clock::time_point now, std::uint32_t session) {
+    pacer.flush(now, link, session, [&](const auto& batch) {
+        apexnet::PacketPool::Lease buffer(apexnet::PacketPool::local());
+        crypto.seal_into(batch, buffer.get());
+        socket.send(buffer.get(), destination);
+    });
 }
 
 std::string lobby_command(apexnet::Lobby& lobby, std::uint32_t player, const apexnet::Bytes& bytes) {
@@ -606,6 +637,10 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     const auto credentials = server_credentials();
     const auto banned = read_bans();
     const auto server_secret = apexnet::random_secret();
+    const auto bandwidth = setting("APEXNET_BANDWIDTH_KIB", apexnet::PacketPacer::default_kib, 8, 1024);
+    const auto threads = setting("APEXNET_PACKET_THREADS",
+        std::clamp(std::thread::hardware_concurrency(), 1u, 4u), 1, 8);
+    apexnet::PacketWorkers packet_workers(threads);
     IngressLimits ingress;
     std::map<apexnet::Bytes, std::uint32_t> used_tickets;
     const auto address = endpoint(ip, port);
@@ -797,6 +832,9 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                             saved->session_confirmed = false;
                             saved->recovery_until.reset();
                             saved->link = apexnet::Link{};
+                            saved->pacer = apexnet::PacketPacer(bandwidth);
+                            saved->snapshot_credit = 1;
+                            saved->snapshot_wire_bytes = 0;
                             saved->publisher = apexnet::WorldPublisher{};
                             secure(*saved);
                             reply(Kind::welcome, id, &*saved);
@@ -821,6 +859,7 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                             peers.push_back({source, apexnet::spawn(id), control->nonce, now});
                             auto& joined = peers.back();
                             joined.transport_session = id;
+                            joined.pacer = apexnet::PacketPacer(bandwidth);
                             secure(joined);
                             do {
                                 joined.recovery_key = new_nonce();
@@ -869,13 +908,16 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                 ++rejected;
                 continue;
             }
-            auto packet = apexnet::decode_datagram(*bytes);
-            if (!packet || peer == peers.end() || !peer->session_confirmed ||
-                packet->session != peer->transport_session) {
+            if (peer == peers.end() || !peer->session_confirmed) {
                 ++rejected;
                 continue;
             }
-            for (auto& message : peer->link.receive(std::move(*packet))) {
+            auto frames = peer->pacer.receive(now, *bytes, peer->transport_session);
+            if (!frames) {
+                ++rejected;
+                continue;
+            }
+            for (auto& packet : *frames) for (auto& message : peer->link.receive(std::move(packet))) {
                 if (message.channel == rpc_channel) {
                     if (!peer->action_budget.allow(seconds, 20, 12)) {
                         ++limited;
@@ -1000,9 +1042,14 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                 world.emplace(player.id, apexnet::Entity{
                     player.id, player_type, player.id, player.x, player.y, {}});
             }
-            for (auto& peer : peers) {
+            packet_workers.for_each(peers.size(), [&](std::size_t index) {
+                auto& peer = peers[index];
                 if (!peer.session_confirmed)
-                    continue;
+                    return;
+                peer.snapshot_credit += peer.pacer.snapshot_hz(tick_rate, peer.snapshot_wire_bytes) / tick_rate;
+                if (peer.snapshot_credit < 1)
+                    return;
+                peer.snapshot_credit = std::min(1.0, peer.snapshot_credit - 1);
                 apexnet::WorldFrame frame{tick, peer.player.id, time_ms, {}};
                 const auto* member = lobby.member(peer.player.id);
                 const bool spectator = member && member->spectator;
@@ -1015,8 +1062,15 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                     frame.entities.emplace(player.id, apexnet::Entity{
                         player.id, player_type, player.id, player.x, player.y, {}});
                 }
-                peer.link.queue(state_channel, peer.publisher.publish(std::move(frame), 2 * tick_rate));
-            }
+                auto payload = peer.publisher.publish(std::move(frame), 2 * tick_rate);
+                constexpr auto per_fragment = apexnet::datagram_header + apexnet::batch_header +
+                    apexnet::frame_length_size + apexnet::security_overhead;
+                const double wire_bytes = payload.size() + per_fragment *
+                    ((payload.size() + apexnet::fragment_size - 1) / apexnet::fragment_size);
+                peer.snapshot_wire_bytes = peer.snapshot_wire_bytes == 0 ? wire_bytes :
+                    0.875 * peer.snapshot_wire_bytes + 0.125 * wire_bytes;
+                peer.link.queue(state_channel, std::move(payload));
+            });
             next_tick += interval;
             if (next_tick <= now)
                 next_tick = now + interval;
@@ -1027,10 +1081,12 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                     peer.link.queue(receipt_channel, encode_status(lobby, peer, peers, server_secret));
             next_roster = now + 350ms;
         }
-        for (auto& peer : peers)
+        packet_workers.for_each(peers.size(), [&](std::size_t index) {
+            auto& peer = peers[index];
             if (peer.session_confirmed)
-                peer.link.flush(now, peer.transport_session,
-                                [&](const auto& bytes) { socket.send(peer.crypto->seal(bytes), peer.address); });
+                flush_encrypted(socket, peer.address, *peer.crypto, peer.pacer, peer.link,
+                                now, peer.transport_session);
+        });
         std::this_thread::sleep_until(std::min(next_tick, now + 5ms));
     }
 }
@@ -1038,6 +1094,7 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
 void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint8_t direction,
                 bool exercise_reliable, bool exercise_replication, std::string initial_command) {
     const auto [account, credential] = local_credential();
+    const auto bandwidth = setting("APEXNET_BANDWIDTH_KIB", apexnet::PacketPacer::default_kib, 8, 1024);
     const auto server = endpoint(ip, port);
     const auto family = server.storage.ss_family;
     UdpSocket socket(family);
@@ -1098,6 +1155,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     bool echo_confirmed = false;
     const apexnet::Bytes echo(2500, 42);
     apexnet::Link link;
+    apexnet::PacketPacer pacer(bandwidth);
     const auto call = [&](Method method, std::uint32_t entity = 0, apexnet::Bytes args = {}) {
         if (++rpc_request == 0)
             ++rpc_request;
@@ -1313,10 +1371,12 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             }
             if (!bytes)
                 continue;
-            auto packet = apexnet::decode_datagram(*bytes);
-            if (!packet || !connected || packet->session != session)
+            if (!connected)
                 continue;
-            for (auto& message : link.receive(std::move(*packet))) {
+            auto frames = pacer.receive(now, *bytes, session);
+            if (!frames)
+                continue;
+            for (auto& packet : *frames) for (auto& message : link.receive(std::move(packet))) {
                 if (message.channel == reset_channel && message.payload == apexnet::Bytes{1}) {
                     reset_confirmed = true;
                     std::cout << "Ordered reset confirmed." << std::endl;
@@ -1419,6 +1479,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             echo_sent = echo_confirmed = false;
             tag_requested = tag_sent = tag_confirmed = false;
             link = apexnet::Link{};
+            pacer = apexnet::PacketPacer(bandwidth);
             server_clock = apexnet::ServerClock{};
             prediction = apexnet::Prediction{};
             interpolation = apexnet::InterpolationBuffer{};
@@ -1482,7 +1543,9 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     if (playing)
                         link.queue(state_channel, apexnet::encode_inputs(prediction.pending()));
                     link.queue(receipt_channel, subscriber.receipt());
-                    next_input = now + client_interval;
+                    // Preserve input coverage within the prediction horizon at high tick rates.
+                    const auto prediction_interval = std::chrono::milliseconds(6000 / tick_rate);
+                    next_input = now + std::min(pacer.input_interval(), prediction_interval);
                 }
                 if (now >= next_print || tag_requested || (playing && exercise_reliable && !tag_sent)) {
                     view_time = std::max(view_time,
@@ -1499,7 +1562,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                         std::cout << "Tick " << latest.tick << " | " << self.id << "* ("
                                   << self.x / 1000.0 << ", " << self.y / 1000.0 << ") | view "
                                   << render.tick << " | RTT " << static_cast<unsigned>(server_clock.rtt())
-                                  << " ms";
+                                  << " ms | send target "
+                                  << static_cast<unsigned>(pacer.bytes_per_second() / 1024) << " KiB/s";
                         for (const auto& player : render.players)
                             if (player.id != player_id)
                                 std::cout << " | " << player.id << " (" << player.x / 1000.0
@@ -1509,7 +1573,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     }
                 }
             }
-            link.flush(now, session, [&](const auto& bytes) { socket.send(crypto->seal(bytes), server); });
+            flush_encrypted(socket, server, *crypto, pacer, link, now, session);
         }
         std::this_thread::sleep_until(now + 5ms);
     }

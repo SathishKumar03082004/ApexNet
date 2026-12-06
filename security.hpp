@@ -1,6 +1,6 @@
 #pragma once
 
-#include "apexnet.hpp"
+#include "connection.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -14,7 +14,6 @@
 namespace apexnet {
 
 using Secret = std::array<std::uint8_t, 32>;
-constexpr std::size_t security_overhead = 27; // three-byte header, counter, GCM tag
 
 inline void require_crypto(NTSTATUS status) {
     if (status < 0)
@@ -102,7 +101,13 @@ public:
     }
 
     Bytes seal(const Bytes& plaintext, std::uint64_t counter) const {
-        Bytes packet{'A', 'S', 1};
+        Bytes packet;
+        seal_into(plaintext, counter, packet);
+        return packet;
+    }
+
+    void seal_into(const Bytes& plaintext, std::uint64_t counter, Bytes& packet) const {
+        packet.assign({'A', 'S', 1});
         append64(packet, counter);
         const auto header = packet.size();
         packet.resize(header + plaintext.size() + 16);
@@ -113,7 +118,6 @@ public:
         require_crypto(BCryptEncrypt(key_, const_cast<PUCHAR>(plaintext.data()),
             static_cast<ULONG>(plaintext.size()), &info, nullptr, 0, packet.data() + header,
             static_cast<ULONG>(plaintext.size()), &written, 0));
-        return packet;
     }
 
     std::optional<Bytes> open(const Bytes& packet) const {
@@ -173,9 +177,14 @@ class SecureChannel {
 public:
     SecureChannel(const Secret& outgoing, const Secret& incoming) : tx_(outgoing), rx_(incoming) {}
     Bytes seal(const Bytes& plaintext) {
+        Bytes packet;
+        seal_into(plaintext, packet);
+        return packet;
+    }
+    void seal_into(const Bytes& plaintext, Bytes& packet) {
         if (next_ == std::numeric_limits<std::uint64_t>::max())
             throw std::runtime_error("Encrypted packet sequence exhausted");
-        return tx_.seal(plaintext, next_++);
+        tx_.seal_into(plaintext, next_++, packet);
     }
     std::optional<Bytes> open(const Bytes& bytes) {
         if (!AeadKey::envelope(bytes) || !replay_.allows(read64(bytes, 3)))

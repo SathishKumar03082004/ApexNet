@@ -2,6 +2,7 @@
 
 #include "connection.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <deque>
@@ -17,8 +18,12 @@ inline constexpr Channels default_channels{
     Delivery::unreliable_sequenced, Delivery::reliable_ordered, Delivery::reliable_unordered,
     Delivery::reliable_ordered, Delivery::reliable_unordered};
 
-inline constexpr std::size_t datagram_limit = 1173;
-inline constexpr std::size_t fragment_size = datagram_limit - 26;
+inline constexpr std::size_t batch_header = 16;
+inline constexpr std::size_t batch_limit = udp_payload_limit - security_overhead;
+inline constexpr std::size_t frame_length_size = 2;
+inline constexpr std::size_t datagram_limit = batch_limit - batch_header - frame_length_size;
+inline constexpr std::size_t datagram_header = 26;
+inline constexpr std::size_t fragment_size = datagram_limit - datagram_header;
 inline constexpr std::size_t fragment_limit = 16;
 inline constexpr std::size_t message_limit = fragment_limit * fragment_size;
 
@@ -103,9 +108,12 @@ public:
             payload.size() > message_limit)
             return false;
         auto& state = channels_[channel];
-        if (modes_[channel] == Delivery::unreliable_sequenced)
+        if (modes_[channel] == Delivery::unreliable_sequenced) {
             state.waiting.clear();
-        if (state.waiting.size() >= 32)
+            if (state.active && state.active->index == 0)
+                state.active.reset();
+        }
+        if (state.waiting.size() + (state.active ? 1u : 0u) >= 32)
             return false;
         state.waiting.push_back(std::move(payload));
         return true;
@@ -115,44 +123,66 @@ public:
 
     template<class Send>
     void flush(Clock::time_point now, std::uint32_t session, Send send) {
+        flush_paced(now, session, [&](const Bytes& bytes, bool) {
+            send(bytes);
+            return true;
+        });
+    }
+
+    template<class TrySend>
+    void flush_paced(Clock::time_point now, std::uint32_t session, TrySend try_send) {
         if (failed_)
             return;
-        for (std::uint8_t channel = 0; channel < channels_.size(); ++channel) {
-            auto& state = channels_[channel];
-            const bool reliable = modes_[channel] != Delivery::unreliable_sequenced;
+        for (const auto& state : channels_)
             for (auto& packet : state.in_flight) {
                 if (now - packet.first >= std::chrono::seconds(5)) {
                     failed_ = true;
                     return;
                 }
+            }
+        // ACK-only traffic has reserved pacing capacity. Gameplay and lobby
+        // channels receive the first opportunity before bulk/diagnostic data.
+        constexpr std::array<std::uint8_t, 8> priority{6, 1, 4, 3, 0, 5, 7, 2};
+        for (const auto channel : priority) {
+            auto& state = channels_[channel];
+            if (state.ack_due)
+                transmit(channel, session, state, nullptr, try_send);
+        }
+        for (const auto channel : priority) {
+            auto& state = channels_[channel];
+            const bool reliable = modes_[channel] != Delivery::unreliable_sequenced;
+            for (auto& packet : state.in_flight) {
                 if (now - packet.last >= std::chrono::milliseconds(200)) {
-                    transmit(channel, session, state, &packet, send);
+                    if (!transmit(channel, session, state, &packet, try_send))
+                        break;
                     packet.last = now;
                 }
             }
-            while (!state.waiting.empty()) {
-                const auto& bytes = state.waiting.front();
-                const auto count = (bytes.size() + fragment_size - 1) / fragment_size;
-                // Keep every outstanding packet inside the peer's ACK bitmap.
+            while (state.active || !state.waiting.empty()) {
                 if (reliable && !state.in_flight.empty() &&
-                    state.next_packet - state.in_flight.front().sequence + count > 33)
+                    state.next_packet - state.in_flight.front().sequence >= 33)
                     break;
-                const auto message = state.next_message++;
-                for (std::size_t index = 0; index < count; ++index) {
-                    const auto offset = index * fragment_size;
-                    const auto end = offset + fragment_size < bytes.size()
-                        ? offset + fragment_size : bytes.size();
-                    Pending packet{state.next_packet++, message,
-                                   static_cast<std::uint8_t>(index), static_cast<std::uint8_t>(count),
-                                   Bytes(bytes.begin() + offset, bytes.begin() + end), now, now};
-                    transmit(channel, session, state, &packet, send);
-                    if (reliable)
-                        state.in_flight.push_back(std::move(packet));
+                if (!state.active) {
+                    state.active = Active{std::move(state.waiting.front()), 0};
+                    state.waiting.pop_front();
                 }
-                state.waiting.pop_front();
+                auto& active = *state.active;
+                const auto count = (active.bytes.size() + fragment_size - 1) / fragment_size;
+                const auto offset = active.index * fragment_size;
+                const auto end = std::min(offset + fragment_size, active.bytes.size());
+                Pending packet{state.next_packet, state.next_message, active.index,
+                    static_cast<std::uint8_t>(count),
+                    Bytes(active.bytes.begin() + offset, active.bytes.begin() + end), now, now};
+                if (!transmit(channel, session, state, &packet, try_send))
+                    break;
+                ++state.next_packet;
+                if (reliable)
+                    state.in_flight.push_back(std::move(packet));
+                if (++active.index == count) {
+                    ++state.next_message;
+                    state.active.reset();
+                }
             }
-            if (state.ack_due)
-                transmit(channel, session, state, nullptr, send);
         }
     }
 
@@ -233,6 +263,11 @@ private:
         unsigned remaining;
     };
 
+    struct Active {
+        Bytes bytes;
+        std::uint8_t index;
+    };
+
     struct Channel {
         std::uint32_t next_packet = 0;
         std::uint32_t next_message = 0;
@@ -242,6 +277,7 @@ private:
         std::optional<std::uint32_t> latest_message;
         std::optional<std::uint32_t> delivered_message;
         std::deque<Bytes> waiting;
+        std::optional<Active> active;
         std::deque<Pending> in_flight;
         std::map<std::uint32_t, Assembly> assemblies;
     };
@@ -254,7 +290,7 @@ private:
     }
 
     template<class Send>
-    static void transmit(std::uint8_t channel, std::uint32_t session, Channel& state,
+    static bool transmit(std::uint8_t channel, std::uint32_t session, Channel& state,
                          const Pending* packet, const Send& send) {
         const bool ack = state.ack_due;
         Bytes bytes{'A', 'N', transport_version, channel};
@@ -267,8 +303,10 @@ private:
         bytes.push_back(packet ? static_cast<std::uint8_t>((packet->count - 1) * 16 + packet->index) : 0);
         if (packet)
             bytes.insert(bytes.end(), packet->payload.begin(), packet->payload.end());
-        send(bytes);
+        if (!send(bytes, !packet))
+            return false;
         state.ack_due = false;
+        return true;
     }
 
     Channels modes_;

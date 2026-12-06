@@ -3,6 +3,8 @@
 #include "replication.hpp"
 #include "lobby.hpp"
 #include "authentication.hpp"
+#include "pacing.hpp"
+#include "packet_workers.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -39,9 +41,9 @@ void check_modes_and_retries() {
     // Drop the middle fragment, then deliver the following ordered message first.
     for (const auto index : {3, 2, 0})
         check(receiver.receive(packets[index]).empty(), "ordered message escaped the gap");
-    check(receiver.receive(packets[5]).at(0).payload == Bytes{5}, "unordered message blocked");
-    check(receiver.receive(packets[4]).at(0).payload == Bytes{4}, "late unordered message lost");
-    check(receiver.receive(packets[5]).empty(), "duplicate unordered message delivered");
+    check(receiver.receive(packets[6]).at(0).payload == Bytes{5}, "unordered message blocked");
+    check(receiver.receive(packets[5]).at(0).payload == Bytes{4}, "late unordered message lost");
+    check(receiver.receive(packets[6]).empty(), "duplicate unordered message delivered");
     const auto acks = drain(receiver, now);
     check(acks.size() == 2 && acks[0].ack == 3 && acks[0].ack_bits == 0b101,
           "wrong selective ACK mask");
@@ -52,7 +54,7 @@ void check_modes_and_retries() {
     const auto fresh = drain(sender, now);
     check(fresh.size() == 1 && receiver.receive(fresh[0]).at(0).payload == Bytes{7},
           "independent channel stalled");
-    check(receiver.receive(packets[6]).empty(), "stale sequenced message delivered");
+    check(receiver.receive(packets[4]).empty(), "stale sequenced message delivered");
 
     auto retry = drain(sender, now + 200ms);
     check(retry.size() == 1 && retry[0].packet == packets[1].packet, "wrong fragment retransmitted");
@@ -353,6 +355,92 @@ void check_packet_security() {
           "invalid input or anti-cheat hook result was accepted");
 }
 
+void check_pacing() {
+    const Link::Clock::time_point now{};
+    Link sender, receiver;
+    PacketPacer outgoing(64), incoming(64);
+    check(sender.queue(2, Bytes(2500, 0x42)) && sender.queue(0, {1}) &&
+          sender.queue(6, {2}) && sender.queue(3, {3}), "pacing fixtures did not queue");
+    std::vector<Bytes> packets;
+    outgoing.flush(now, sender, 1, [&](const Bytes& bytes) { packets.push_back(bytes); });
+    check(packets.size() == 2 && outgoing.sent_bytes() <= 2400, "initial byte budget failed");
+    const auto first = decode_batch(packets.front(), 1);
+    check(first && first->frames.size() == 3 && first->frames[0].channel == 6 &&
+          first->frames[1].channel == 3 && first->frames[2].channel == 0,
+          "batching or priority did not put small control frames ahead of bulk");
+    auto truncated = packets.front();
+    truncated.pop_back();
+    check(!decode_batch(truncated, 1) && !decode_batch(packets.front(), 2),
+          "malformed batch or wrong session accepted");
+
+    auto received = incoming.receive(now + 10ms, packets.front(), 1).value();
+    for (auto& frame : received)
+        receiver.receive(std::move(frame));
+    check(incoming.receive(now + 11ms, packets.front(), 1)->empty(), "outer duplicate delivered");
+    incoming.flush(now + 15ms, receiver, 1, [&](const Bytes& bytes) {
+        const auto feedback = decode_batch(bytes, 1);
+        check(feedback && feedback->ack, "feedback missing");
+        auto frames = outgoing.receive(now + 30ms, bytes, 1).value();
+        for (auto& frame : frames)
+            sender.receive(std::move(frame));
+    });
+    check(outgoing.rtt_ms() > 0, "RTT feedback ignored");
+    const auto original_rate = outgoing.bytes_per_second();
+    const auto original_frequency = outgoing.snapshot_hz(60, 600);
+    // The second batch was omitted, producing a loss on the next pacing epoch.
+    outgoing.flush(now + 500ms, sender, 1, [](const Bytes&) {});
+    check(outgoing.bytes_per_second() < original_rate &&
+          outgoing.snapshot_hz(60, 600) < original_frequency && outgoing.input_interval() > 20ms,
+          "loss did not reduce pacing and snapshot frequency");
+
+    Link paused;
+    check(paused.queue(6, {4}), "cannot queue deferred RPC");
+    paused.flush_paced(now, 1, [](const Bytes&, bool) { return false; });
+    const auto resumed = drain(paused, now + 1ms);
+    check(resumed.size() == 1 && resumed[0].packet == 0 && resumed[0].message == 0,
+          "deferral consumed sequence or dropped message");
+}
+
+void check_compact_snapshots_and_workers() {
+    WorldFrame typical{1, 1, 100, {{1, {1, 1, 1, 400000, 300000, {}}}}};
+    for (std::uint32_t id = 2; id <= 80; ++id)
+        typical.entities.emplace(id, Entity{id, 1, id, 400000, 300000, {{1, 7}}});
+    const auto compact = encode_world(typical);
+    check(compact.size() < encode_world_fields(typical, nullptr, true).size() &&
+          decode_world(compact, nullptr)->entities.size() == 80, "compact full snapshot failed");
+    auto expanded = typical;
+    expanded.entities.clear();
+    for (std::uint32_t i = 0; i < entity_limit; ++i) {
+        const auto id = 1 + i * 10000000u;
+        Variables values;
+        for (std::uint8_t key = 0; key < variable_limit; ++key)
+            values.emplace(key, std::numeric_limits<std::int32_t>::min());
+        expanded.entities.emplace(id, Entity{id, 65535, 0xffffffffu, 0xffffffffu, 0xffffffffu, values});
+    }
+    const auto full = encode_world(expanded);
+    check(!full.empty() && full.size() <= message_limit && (full[1] & 2) &&
+          decode_world(full, nullptr)->entities.at(1).variables.at(0) ==
+              std::numeric_limits<std::int32_t>::min(), "maximum-size fixed-width fallback failed");
+    auto changed = typical;
+    changed.tick = 2;
+    changed.entities.at(1).x = 0xffffffffu;
+    changed.entities.at(2).y = 0;
+    const auto delta = encode_world(changed, &typical);
+    const auto patched = decode_world(delta, &typical);
+    check(patched && patched->entities.at(1).x == 0xffffffffu && patched->entities.at(2).y == 0,
+          "packed directional delta lost large or negative changes");
+
+    PacketWorkers workers(4);
+    std::array<std::size_t, 48> lengths{};
+    workers.for_each(lengths.size(), [&](std::size_t index) {
+        auto frame = typical;
+        frame.tick += static_cast<std::uint32_t>(index);
+        lengths[index] = encode_world(frame).size();
+    });
+    check(std::all_of(lengths.begin(), lengths.end(), [&](auto size) { return size == compact.size(); }),
+          "parallel encode skipped work or produced inconsistent packets");
+}
+
 int main() {
     try {
         check_modes_and_retries();
@@ -365,6 +453,8 @@ int main() {
         check_game_messages();
         check_lobby();
         check_packet_security();
+        check_pacing();
+        check_compact_snapshots_and_workers();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

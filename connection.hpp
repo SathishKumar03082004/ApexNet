@@ -5,7 +5,9 @@
 namespace apexnet {
 
 inline constexpr std::uint8_t control_version = 1;
-inline constexpr std::uint8_t transport_version = 6;
+inline constexpr std::uint8_t transport_version = 7;
+inline constexpr std::size_t udp_payload_limit = 1200;
+inline constexpr std::size_t security_overhead = 27;
 
 enum class ControlKind : std::uint8_t {
     hello = 1, welcome, ping, pong, disconnect, disconnected, incompatible, full,

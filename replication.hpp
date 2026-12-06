@@ -1,11 +1,10 @@
 #pragma once
 
-#include "apexnet.hpp"
+#include "transport.hpp"
 
 #include <deque>
 #include <functional>
 #include <map>
-#include <set>
 #include <utility>
 
 namespace apexnet {
@@ -101,140 +100,251 @@ struct WorldFrame {
 inline constexpr std::uint8_t type_field = 1, owner_field = 2, x_field = 4,
     y_field = 8, variables_field = 16, all_fields = 31;
 
-inline Bytes encode_world(const WorldFrame& frame, const WorldFrame* baseline = nullptr) {
+class BitWriter {
+public:
+    explicit BitWriter(Bytes& bytes) : bytes_(bytes), bit_(bytes.size() * 8) {}
+
+    void put(std::uint32_t value, unsigned width) {
+        while (width != 0) {
+            const auto offset = static_cast<unsigned>(bit_ % 8);
+            if (offset == 0)
+                bytes_.push_back(0);
+            const auto take = std::min(width, 8u - offset);
+            bytes_.back() |= static_cast<std::uint8_t>((value & ((1u << take) - 1)) << offset);
+            value >>= take;
+            bit_ += take;
+            width -= take;
+        }
+    }
+
+    void var(std::uint32_t value) {
+        while (value >= 128) {
+            put((value & 127) | 128, 8);
+            value >>= 7;
+        }
+        put(value, 8);
+    }
+
+private:
+    Bytes& bytes_;
+    std::size_t bit_;
+};
+
+class BitReader {
+public:
+    BitReader(const Bytes& bytes, std::size_t offset) : bytes_(bytes), bit_(offset * 8) {}
+
+    std::uint32_t get(unsigned width) {
+        if (!valid_ || bit_ + width > bytes_.size() * 8) {
+            valid_ = false;
+            return 0;
+        }
+        std::uint32_t value = 0;
+        for (unsigned consumed = 0; consumed < width;) {
+            const auto offset = static_cast<unsigned>(bit_ % 8);
+            const auto take = std::min(width - consumed, 8u - offset);
+            const auto part = (bytes_[bit_ / 8] >> offset) & ((1u << take) - 1);
+            value |= part << consumed;
+            bit_ += take;
+            consumed += take;
+        }
+        return value;
+    }
+
+    std::uint32_t var() {
+        std::uint32_t value = 0;
+        for (unsigned shift = 0; shift <= 28; shift += 7) {
+            const auto part = get(8);
+            if (!valid_ || (shift == 28 && part > 15))
+                break;
+            value |= (part & 127) << shift;
+            if ((part & 128) == 0) {
+                if (shift != 0 && part == 0)
+                    valid_ = false;
+                return value;
+            }
+        }
+        valid_ = false;
+        return 0;
+    }
+
+    bool valid() const { return valid_; }
+    bool finished() {
+        const auto padding = (8 - bit_ % 8) % 8;
+        return valid_ && bit_ + padding == bytes_.size() * 8 && get(static_cast<unsigned>(padding)) == 0;
+    }
+
+private:
+    const Bytes& bytes_;
+    std::size_t bit_;
+    bool valid_ = true;
+};
+
+inline std::uint32_t zigzag(std::uint32_t value) {
+    return (value << 1) ^ (0u - (value >> 31));
+}
+
+inline std::uint32_t unzigzag(std::uint32_t value) {
+    return (value >> 1) ^ (0u - (value & 1u));
+}
+
+inline Bytes encode_world_fields(const WorldFrame& frame, const WorldFrame* baseline, bool fixed) {
     if (frame.entities.size() > entity_limit)
         return {};
-    Bytes bytes{'W', static_cast<std::uint8_t>(baseline != nullptr)};
+    Bytes bytes{'W', static_cast<std::uint8_t>((baseline ? 1 : 0) | (fixed ? 2 : 0))};
     append(bytes, frame.tick, 4);
     append(bytes, baseline ? baseline->tick : 0, 4);
     append(bytes, frame.recipient, 4);
     append(bytes, static_cast<std::uint32_t>(frame.time_ms >> 32), 4);
     append(bytes, static_cast<std::uint32_t>(frame.time_ms), 4);
     append(bytes, 0, 2);
+    BitWriter writer(bytes);
+    const auto number = [&](std::uint32_t value, unsigned width = 32) {
+        if (fixed)
+            writer.put(value, width);
+        else
+            writer.var(value);
+    };
     unsigned count = 0;
+    std::uint32_t previous_id = 0;
+    const auto record = [&](std::uint32_t id, unsigned mask) {
+        number(id - previous_id);
+        writer.put(mask, 5);
+        previous_id = id;
+        ++count;
+    };
+    const Entities empty;
+    const auto& old_entities = baseline ? baseline->entities : empty;
+    auto old = old_entities.begin();
     for (const auto& pair : frame.entities) {
         const auto& entity = pair.second;
-        std::uint8_t fields = all_fields;
-        if (baseline) {
-            const auto previous = baseline->entities.find(entity.id);
-            if (previous != baseline->entities.end()) {
-                const auto& old = previous->second;
-                fields = (entity.type != old.type ? type_field : 0) |
-                         (entity.owner != old.owner ? owner_field : 0) |
-                         (entity.x != old.x ? x_field : 0) | (entity.y != old.y ? y_field : 0) |
-                         (entity.variables != old.variables ? variables_field : 0);
-            }
+        while (old != old_entities.end() && old->first < entity.id) {
+            record(old->first, 0);
+            ++old;
         }
-        if (fields == 0)
+        const Entity* before = nullptr;
+        unsigned mask = all_fields;
+        if (old != old_entities.end() && old->first == entity.id) {
+            before = &old->second;
+            mask = (entity.type != before->type ? type_field : 0) |
+                   (entity.owner != before->owner ? owner_field : 0) |
+                   (entity.x != before->x ? x_field : 0) |
+                   (entity.y != before->y ? y_field : 0) |
+                   (entity.variables != before->variables ? variables_field : 0);
+            ++old;
+        }
+        if (!mask)
             continue;
-        ++count;
-        append(bytes, entity.id, 4);
-        bytes.push_back(fields);
-        if (fields & type_field)
-            append(bytes, entity.type, 2);
-        if (fields & owner_field)
-            append(bytes, entity.owner, 4);
-        if (fields & x_field)
-            append(bytes, entity.x, 4);
-        if (fields & y_field)
-            append(bytes, entity.y, 4);
-        if (fields & variables_field) {
+        record(entity.id, mask);
+        if (mask & type_field)
+            number(entity.type, 16);
+        if (mask & owner_field)
+            number(entity.owner);
+        if (mask & x_field)
+            number(before ? zigzag(entity.x - before->x) : entity.x);
+        if (mask & y_field)
+            number(before ? zigzag(entity.y - before->y) : entity.y);
+        if (mask & variables_field) {
             if (entity.variables.size() > variable_limit)
                 return {};
-            bytes.push_back(static_cast<std::uint8_t>(entity.variables.size()));
+            writer.put(static_cast<std::uint32_t>(entity.variables.size()), 4);
             for (const auto& variable : entity.variables) {
-                bytes.push_back(variable.first);
-                append(bytes, static_cast<std::uint32_t>(variable.second), 4);
+                writer.put(variable.first, 8);
+                number(zigzag(static_cast<std::uint32_t>(variable.second)));
             }
         }
     }
-    if (baseline) {
-        for (const auto& previous : baseline->entities) {
-            if (frame.entities.count(previous.first) == 0) {
-                ++count;
-                append(bytes, previous.first, 4);
-                bytes.push_back(0);
-            }
-        }
+    while (old != old_entities.end()) {
+        record(old->first, 0);
+        ++old;
     }
     bytes[22] = static_cast<std::uint8_t>(count >> 8);
     bytes[23] = static_cast<std::uint8_t>(count);
     return bytes;
 }
 
+inline Bytes encode_world(const WorldFrame& frame, const WorldFrame* baseline = nullptr) {
+    auto bytes = encode_world_fields(frame, baseline, false);
+    if (bytes.size() > message_limit)
+        bytes = encode_world_fields(frame, baseline, true);
+    if (bytes.size() > message_limit)
+        return {};
+    return bytes;
+}
+
 inline std::optional<WorldFrame> decode_world(const Bytes& bytes, const WorldFrame* baseline) {
-    if (bytes.size() < 24 || bytes[0] != 'W' || bytes[1] > 1)
+    if (bytes.size() < 24 || bytes[0] != 'W' || bytes[1] > 3)
         return std::nullopt;
+    const bool delta = (bytes[1] & 1) != 0;
+    const bool fixed = (bytes[1] & 2) != 0;
     const auto tick = read(bytes, 2, 4);
     const auto recipient = read(bytes, 10, 4);
-    if (bytes[1] && (!baseline || baseline->tick != read(bytes, 6, 4) ||
+    if (delta && (!baseline || baseline->tick != read(bytes, 6, 4) ||
                      baseline->recipient != recipient || !newer(tick, baseline->tick)))
         return std::nullopt;
     WorldFrame frame{tick, recipient,
         (static_cast<std::uint64_t>(read(bytes, 14, 4)) << 32) | read(bytes, 18, 4),
-        bytes[1] ? baseline->entities : Entities{}};
+        delta ? baseline->entities : Entities{}};
     const auto count = read(bytes, 22, 2);
     if (count > 2 * entity_limit)
         return std::nullopt;
 
-    std::set<std::uint32_t> seen;
-    std::size_t offset = 24;
+    BitReader reader(bytes, 24);
+    const auto number = [&](unsigned width = 32) {
+        return fixed ? reader.get(width) : reader.var();
+    };
+    std::uint32_t id = 0;
     for (unsigned i = 0; i < count; ++i) {
-        if (bytes.size() - offset < 5)
+        const auto gap = number();
+        const auto fields = reader.get(5);
+        if (!reader.valid() || gap == 0 || id + gap < id)
             return std::nullopt;
-        const auto id = read(bytes, offset, 4);
-        const auto fields = bytes[offset + 4];
-        offset += 5;
-        if (id == 0 || fields > all_fields || !seen.insert(id).second)
-            return std::nullopt;
+        id += gap;
         if (fields == 0) {
-            if (!bytes[1] || frame.entities.erase(id) != 1)
+            if (!delta || frame.entities.erase(id) != 1)
                 return std::nullopt;
             continue;
         }
         const auto existing = frame.entities.find(id);
-        if (existing == frame.entities.end() && fields != all_fields)
+        const bool known = existing != frame.entities.end();
+        if (!known && fields != all_fields)
             return std::nullopt;
-        Entity entity = existing == frame.entities.end() ? Entity{id, 0, 0, 0, 0, {}} : existing->second;
-        const std::size_t fixed = ((fields & type_field) ? 2 : 0) + ((fields & owner_field) ? 4 : 0) +
-            ((fields & x_field) ? 4 : 0) + ((fields & y_field) ? 4 : 0);
-        if (bytes.size() - offset < fixed)
-            return std::nullopt;
-        const auto field = [&](unsigned width) {
-            const auto value = read(bytes, offset, width);
-            offset += width;
-            return value;
-        };
-        if (fields & type_field)
-            entity.type = static_cast<std::uint16_t>(field(2));
-        if (fields & owner_field)
-            entity.owner = field(4);
-        if (fields & x_field)
-            entity.x = field(4);
-        if (fields & y_field)
-            entity.y = field(4);
-        if (fields & variables_field) {
-            if (offset == bytes.size())
+        Entity entity = known ? existing->second : Entity{id, 0, 0, 0, 0, {}};
+        if (fields & type_field) {
+            const auto type = number(16);
+            if (type == 0 || type > 65535)
                 return std::nullopt;
-            const auto variables = bytes[offset++];
-            if (variables > variable_limit || bytes.size() - offset < variables * 5u)
+            entity.type = static_cast<std::uint16_t>(type);
+        }
+        if (fields & owner_field)
+            entity.owner = number();
+        if (fields & x_field) {
+            const auto value = number();
+            entity.x = known ? entity.x + unzigzag(value) : value;
+        }
+        if (fields & y_field) {
+            const auto value = number();
+            entity.y = known ? entity.y + unzigzag(value) : value;
+        }
+        if (fields & variables_field) {
+            const auto variables = reader.get(4);
+            if (variables > variable_limit)
                 return std::nullopt;
             entity.variables.clear();
             for (unsigned j = 0; j < variables; ++j) {
-                const auto key = bytes[offset++];
-                const auto value = field(4);
-                // Convert the two's-complement wire representation portably.
+                const auto key = static_cast<std::uint8_t>(reader.get(8));
+                const auto value = unzigzag(number());
                 const auto signed_value = static_cast<std::int64_t>(value) -
                     (value >= 0x80000000u ? 0x100000000LL : 0);
                 if (!entity.variables.emplace(key, static_cast<std::int32_t>(signed_value)).second)
                     return std::nullopt;
             }
         }
-        if (entity.type == 0)
+        if (!reader.valid())
             return std::nullopt;
         frame.entities.insert_or_assign(id, std::move(entity));
     }
-    if (offset != bytes.size() || frame.entities.size() > entity_limit ||
+    if (!reader.finished() || frame.entities.size() > entity_limit ||
         frame.entities.count(frame.recipient) == 0)
         return std::nullopt;
     return frame;
@@ -257,13 +367,22 @@ public:
     }
 
     Bytes publish(WorldFrame frame, unsigned refresh_ticks) {
-        auto bytes = encode_world(frame);
+        Bytes bytes;
+        Bytes delta;
         if (baseline_ && last_full_ && frame.tick - *last_full_ < refresh_ticks) {
-            auto delta = encode_world(frame, &*baseline_);
+            delta = encode_world(frame, &*baseline_);
+            // Even an all-small full record needs five single-byte numbers,
+            // a five-bit mask, and a four-bit variable count.
+            const auto smallest_full = 24 + (frame.entities.size() * 49 + 7) / 8;
+            if (!delta.empty() && delta.size() < smallest_full)
+                bytes = std::move(delta);
+        }
+        if (bytes.empty()) {
+            bytes = encode_world(frame);
             if (!delta.empty() && delta.size() < bytes.size())
                 bytes = std::move(delta);
         }
-        if (!bytes.empty() && bytes[1] == 0)
+        if (!bytes.empty() && (bytes[1] & 1) == 0)
             last_full_ = frame.tick;
         sent_.push_back(std::move(frame));
         if (sent_.size() > 16)
@@ -284,7 +403,7 @@ public:
             (!received_.empty() && !newer(read(bytes, 2, 4), latest()->tick)))
             return false;
         const WorldFrame* baseline = nullptr;
-        if (bytes[1] == 1) {
+        if (bytes[1] & 1) {
             for (const auto& frame : received_)
                 if (frame.tick == read(bytes, 6, 4)) {
                     baseline = &frame;
