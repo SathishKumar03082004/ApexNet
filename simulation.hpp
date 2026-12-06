@@ -25,6 +25,28 @@ inline Player move_player(Player player, unsigned direction, unsigned rate) {
 
 inline unsigned rollback_window(unsigned rate) { return (rate + 3) / 4; }
 
+struct InputValidation {
+    std::uint32_t player;
+    Input command;
+    std::uint32_t current_tick;
+    unsigned tick_rate;
+    bool may_play;
+};
+
+// The game can attach its own check after the protocol's mandatory checks.
+using AntiCheatHook = bool (*)(const InputValidation&);
+
+inline bool validate_input(const InputValidation& input, AntiCheatHook hook = nullptr) {
+    const auto direction = input.command.direction;
+    if (!input.may_play || direction > 15 || (direction & 3) == 3 || (direction & 12) == 12)
+        return false;
+    const auto tick = input.command.tick;
+    const auto current = input.current_tick;
+    const bool in_window = newer(tick, current) ? tick - current <= prediction_limit
+                                                : current - tick <= rollback_window(input.tick_rate);
+    return in_window && (!hook || hook(input));
+}
+
 // The demo's movement is independent per player. Replaying a corrected
 // trajectory therefore gives the same result as replaying the whole arena.
 class MovementHistory {

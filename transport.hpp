@@ -17,8 +17,8 @@ inline constexpr Channels default_channels{
     Delivery::unreliable_sequenced, Delivery::reliable_ordered, Delivery::reliable_unordered,
     Delivery::reliable_ordered, Delivery::reliable_unordered};
 
-inline constexpr std::size_t datagram_limit = 1200;
-inline constexpr std::size_t fragment_size = 1174;
+inline constexpr std::size_t datagram_limit = 1173;
+inline constexpr std::size_t fragment_size = datagram_limit - 26;
 inline constexpr std::size_t fragment_limit = 16;
 inline constexpr std::size_t message_limit = fragment_limit * fragment_size;
 

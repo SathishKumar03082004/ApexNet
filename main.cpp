@@ -6,15 +6,19 @@
 #include "simulation.hpp"
 #include "replication.hpp"
 #include "lobby.hpp"
+#include "authentication.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <iterator>
-#include <random>
+#include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -92,7 +96,7 @@ struct UdpSocket {
     }
 
     std::optional<apexnet::Bytes> receive(Endpoint& source) const {
-        std::array<std::uint8_t, apexnet::datagram_limit> buffer{};
+        std::array<std::uint8_t, apexnet::datagram_limit + apexnet::security_overhead> buffer{};
         const int size = recvfrom(handle, reinterpret_cast<char*>(buffer.data()),
                                   static_cast<int>(buffer.size()), 0,
                                   source.address(), &source.size);
@@ -151,12 +155,125 @@ bool same_endpoint(const Endpoint& a, const Endpoint& b) {
            std::memcmp(&lhs.sin6_addr, &rhs.sin6_addr, sizeof(lhs.sin6_addr)) == 0;
 }
 
+std::string ip_identity(const Endpoint& endpoint) {
+    if (endpoint.storage.ss_family == AF_INET) {
+        const auto& address = *reinterpret_cast<const sockaddr_in*>(endpoint.address());
+        return std::string(1, '4') +
+               std::string(reinterpret_cast<const char*>(&address.sin_addr), 4);
+    }
+    const auto& address = *reinterpret_cast<const sockaddr_in6*>(endpoint.address());
+    const auto* bytes = reinterpret_cast<const char*>(&address.sin6_addr);
+    if (IN6_IS_ADDR_V4MAPPED(&address.sin6_addr))
+        return std::string(1, '4') + std::string(bytes + 12, 4);
+    return std::string(1, '6') + std::string(bytes, 16);
+}
+
+std::string endpoint_identity(const Endpoint& endpoint, std::string ip) {
+    const auto port = endpoint.storage.ss_family == AF_INET
+        ? reinterpret_cast<const sockaddr_in*>(endpoint.address())->sin_port
+        : reinterpret_cast<const sockaddr_in6*>(endpoint.address())->sin6_port;
+    ip.append(reinterpret_cast<const char*>(&port), sizeof(port));
+    if (endpoint.storage.ss_family == AF_INET6) {
+        const auto scope = reinterpret_cast<const sockaddr_in6*>(endpoint.address())->sin6_scope_id;
+        ip.append(reinterpret_cast<const char*>(&scope), sizeof(scope));
+    }
+    return ip;
+}
+
+std::pair<std::string, apexnet::Secret> local_credential() {
+    const char* account = std::getenv("APEXNET_USER");
+    const char* raw = std::getenv("APEXNET_KEY");
+    const std::string username = account && *account ? account : "player";
+    const auto key = raw ? apexnet::parse_secret(raw) : std::nullopt;
+    if (!apexnet::valid_username(username) || !key)
+        throw std::runtime_error("Set APEXNET_KEY to a 32-byte hexadecimal key and optionally APEXNET_USER");
+    return {username, *key};
+}
+
+apexnet::Credentials server_credentials() {
+    const char* path = std::getenv("APEXNET_CREDENTIALS");
+    if (!path || !*path)
+        return {local_credential()};
+    std::ifstream file(path);
+    if (!file)
+        throw std::runtime_error("Cannot open APEXNET_CREDENTIALS");
+    apexnet::Credentials result;
+    for (std::string line; std::getline(file, line);) {
+        if (line.empty() || line.front() == '#')
+            continue;
+        const auto colon = line.find(':');
+        if (colon == std::string::npos)
+            throw std::runtime_error("Invalid credential record");
+        const auto user = line.substr(0, colon);
+        const auto key = apexnet::parse_secret(line.substr(colon + 1));
+        if (!apexnet::valid_username(user) || !key || !result.emplace(user, *key).second)
+            throw std::runtime_error("Invalid or duplicate credential record");
+    }
+    if (result.empty())
+        throw std::runtime_error("No server credentials configured");
+    return result;
+}
+
+std::set<std::string> read_bans() {
+    const char* path = std::getenv("APEXNET_BAN_FILE");
+    if (!path || !*path)
+        return {};
+    std::ifstream file(path);
+    if (!file)
+        throw std::runtime_error("Cannot open APEXNET_BAN_FILE");
+    std::set<std::string> result;
+    for (std::string line; std::getline(file, line);) {
+        const auto end = line.find('#');
+        std::istringstream entry(line.substr(0, end));
+        std::string address, extra;
+        if (entry >> address) {
+            if (entry >> extra)
+                throw std::runtime_error("Invalid address record in APEXNET_BAN_FILE");
+            result.insert(ip_identity(endpoint(address.c_str(), 0)));
+        }
+    }
+    return result;
+}
+
+class IngressLimits {
+public:
+    bool allow(const std::string& ip, bool bootstrap, double now) {
+        if (!global_.allow(now, 40000, 8000) ||
+            (bootstrap && !global_handshake_.allow(now, 400, 128)))
+            return false;
+        auto entry = sources_.find(ip);
+        if (entry == sources_.end()) {
+            if (sources_.size() >= 4096)
+                return false;
+            entry = sources_.try_emplace(ip).first;
+        }
+        return entry->second.packets.allow(now, 1200, 320) &&
+               (!bootstrap || entry->second.handshake.allow(now, 15, 12));
+    }
+
+    void prune(double now) {
+        for (auto entry = sources_.begin(); entry != sources_.end();) {
+            if (now - entry->second.packets.last > 15)
+                entry = sources_.erase(entry);
+            else
+                ++entry;
+        }
+    }
+private:
+    struct Source {
+        apexnet::PacketBudget packets, handshake;
+    };
+    apexnet::PacketBudget global_, global_handshake_;
+    std::map<std::string, Source> sources_;
+};
+
 struct DirectRoute {
     std::uint32_t player;
     std::uint32_t session;
     Endpoint address;
     bool can_send;
-    std::optional<std::uint32_t> last_wave;
+    apexnet::AeadKey outgoing;
+    apexnet::AeadKey incoming;
 };
 
 struct RoomStatus {
@@ -193,16 +310,21 @@ std::optional<RoomStatus> decode_status(const apexnet::Bytes& data, int family) 
         const auto permitted = data[offset + 10];
         const auto length = data[offset + 11];
         offset += 12;
-        if (length == 0 || length > data.size() - offset || permitted > 1 || port == 0)
+        if (length == 0 || data.size() - offset < length + 64u || permitted > 1 || port == 0)
             return std::nullopt;
         const std::string host(data.begin() + offset, data.begin() + offset + length);
         offset += length;
+        apexnet::Secret outgoing{}, incoming{};
+        std::copy_n(data.begin() + offset, 32, outgoing.begin());
+        std::copy_n(data.begin() + offset + 32, 32, incoming.begin());
+        offset += 64;
         if (family == AF_INET && host.find(':') != std::string::npos)
             continue;
         if (family == AF_INET6 && host.find(':') == std::string::npos)
             continue;
         try {
-            status.routes.push_back({player, session, endpoint(host.c_str(), port), permitted != 0, {}});
+            status.routes.push_back({player, session, endpoint(host.c_str(), port), permitted != 0,
+                                     apexnet::AeadKey(outgoing), apexnet::AeadKey(incoming)});
         } catch (const std::runtime_error&) {
             return std::nullopt;
         }
@@ -226,10 +348,14 @@ struct Peer {
     std::uint64_t recovery_key = 0;
     std::optional<Clock::time_point> recovery_until;
     bool ever_confirmed = false;
+    std::string account;
+    apexnet::Bytes auth_context;
+    std::optional<apexnet::SecureChannel> crypto;
+    apexnet::PacketBudget action_budget;
 };
 
 apexnet::Bytes encode_status(const apexnet::Lobby& lobby, const Peer& viewer,
-                             const std::vector<Peer>& peers) {
+                             const std::vector<Peer>& peers, const apexnet::Secret& server_secret) {
     const auto* room = lobby.room(viewer.player.id);
     const auto* member = lobby.member(viewer.player.id);
     apexnet::Bytes bytes{'L'};
@@ -259,6 +385,16 @@ apexnet::Bytes encode_status(const apexnet::Lobby& lobby, const Peer& viewer,
         bytes.push_back(lobby.playing(peer.player.id) ? 1 : 0);
         bytes.push_back(static_cast<std::uint8_t>(name.size()));
         bytes.insert(bytes.end(), name.begin(), name.end());
+        const auto pair_key = [&](std::uint32_t from, std::uint32_t to) {
+            apexnet::Bytes context;
+            apexnet::append(context, from, 4);
+            apexnet::append(context, to, 4);
+            return apexnet::derive(server_secret, "ApexNet v6 direct event", context);
+        };
+        const auto outgoing = pair_key(viewer.transport_session, peer.transport_session);
+        const auto incoming = pair_key(peer.transport_session, viewer.transport_session);
+        bytes.insert(bytes.end(), outgoing.begin(), outgoing.end());
+        bytes.insert(bytes.end(), incoming.begin(), incoming.end());
     }
     return bytes;
 }
@@ -311,8 +447,9 @@ apexnet::RpcRouter demo_rpcs(apexnet::EntityStore& markers, const std::vector<Pe
 }
 
 std::uint64_t new_nonce() {
-    std::random_device random;
-    const auto value = (static_cast<std::uint64_t>(random()) << 32) | random();
+    const auto secret = apexnet::random_secret();
+    auto value = std::uint64_t{0};
+    std::memcpy(&value, secret.data(), sizeof(value));
     return value == 0 ? 1 : value;
 }
 
@@ -464,7 +601,13 @@ void run_discovery(std::uint16_t port, const char* target) {
         std::cout << "No ApexNet servers replied." << std::endl;
 }
 
-void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned capacity) {
+void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned capacity,
+                apexnet::AntiCheatHook anti_cheat = nullptr) {
+    const auto credentials = server_credentials();
+    const auto banned = read_bans();
+    const auto server_secret = apexnet::random_secret();
+    IngressLimits ingress;
+    std::map<apexnet::Bytes, std::uint32_t> used_tickets;
     const auto address = endpoint(ip, port);
     UdpSocket socket(address.storage.ss_family);
     if (std::string_view(ip) == "::") {
@@ -484,7 +627,7 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     apexnet::EntityStore markers;
     apexnet::Lobby lobby(capacity);
     const auto rpcs = demo_rpcs(markers, peers, lobby);
-    std::uint32_t next_id = std::random_device{}() & (apexnet::game_entity_bit - 1);
+    std::uint32_t next_id = static_cast<std::uint32_t>(new_nonce()) & (apexnet::game_entity_bit - 1);
     std::uint64_t issued_sessions = 0;
     const auto allocate_session = [&]() -> std::uint32_t {
         if (issued_sessions == apexnet::game_entity_bit - 1)
@@ -498,8 +641,30 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
     const auto epoch = Clock::now();
     auto next_tick = epoch;
     auto next_roster = epoch;
+    auto next_cleanup = epoch;
+    auto next_report = epoch + 5s;
+    unsigned rejected = 0, limited = 0, invalid_input = 0;
     for (;;) {
         const auto now = Clock::now();
+        const auto seconds = milliseconds(now, epoch) / 1000;
+        const auto bucket = static_cast<std::uint32_t>(seconds / 5);
+        if (now >= next_cleanup) {
+            ingress.prune(seconds);
+            for (auto it = used_tickets.begin(); it != used_tickets.end();) {
+                if (bucket - it->second > 1)
+                    it = used_tickets.erase(it);
+                else
+                    ++it;
+            }
+            next_cleanup = now + 1s;
+        }
+        if (now >= next_report) {
+            if (rejected || limited || invalid_input)
+                std::cout << "Rejected datagrams: " << rejected << ", blocked or rate-limited: "
+                          << limited << ", invalid inputs: " << invalid_input << std::endl;
+            rejected = limited = invalid_input = 0;
+            next_report = now + 5s;
+        }
         peers.erase(std::remove_if(peers.begin(), peers.end(), [&](Peer& peer) {
             if (!peer.recovery_until && (peer.link.failed() || now - peer.last_heartbeat >= idle_timeout)) {
                 if (peer.ever_confirmed) {
@@ -520,15 +685,48 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
 
         for (int i = 0; i < 256; ++i) {
             Endpoint source;
-            const auto bytes = socket.receive(source);
-            if (!bytes)
+            const auto wire = socket.receive(source);
+            if (!wire)
                 break;
+            if (wire->empty()) {
+                ++rejected;
+                continue;
+            }
+            const auto source_ip = ip_identity(source);
+            const bool encrypted = apexnet::AeadKey::envelope(*wire);
+            if (banned.count(source_ip) || !ingress.allow(source_ip, !encrypted, seconds)) {
+                ++limited;
+                continue;
+            }
+            const auto source_identity = endpoint_identity(source, source_ip);
+            if (wire->size() >= 3 && (*wire)[0] == 'A' && (*wire)[1] == 'Q') {
+                if (const auto reply = apexnet::challenge(server_secret, *wire, source_identity, bucket))
+                    socket.send(*reply, source);
+                else
+                    ++rejected;
+                continue;
+            }
             auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer& existing) {
                 return !existing.recovery_until && same_endpoint(existing.address, source);
             });
-            if (const auto control = apexnet::decode_control(*bytes)) {
+            std::optional<apexnet::AuthenticatedHello> authenticated;
+            std::optional<apexnet::Bytes> bytes;
+            std::optional<apexnet::Control> control;
+            if (encrypted && peer != peers.end() && peer->crypto) {
+                bytes = peer->crypto->open(*wire);
+                if (bytes)
+                    control = apexnet::decode_control(*bytes);
+            } else if (!encrypted && wire->size() >= 3 && (*wire)[0] == 'A' && (*wire)[1] == 'B') {
+                authenticated = apexnet::authenticate(server_secret, credentials, *wire, source_identity, bucket);
+                if (authenticated)
+                    control = authenticated->hello;
+            } else if (const auto discovery = apexnet::decode_control(*wire);
+                       discovery && discovery->kind == apexnet::ControlKind::discover) {
+                control = discovery;
+            }
+            if (control) {
                 using Kind = apexnet::ControlKind;
-                const auto reply = [&](Kind kind, std::uint32_t id = 0, const Peer* identity = nullptr) {
+                const auto reply = [&](Kind kind, std::uint32_t id = 0, Peer* identity = nullptr) {
                     apexnet::Control message{kind, control->nonce, id};
                     if (kind == Kind::offer) {
                         message.players = static_cast<std::uint16_t>(std::count_if(
@@ -545,25 +743,45 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                         apexnet::set_clock_stamp(message, static_cast<std::uint64_t>(
                             milliseconds(Clock::now(), epoch)));
                     message.probe = control->probe;
-                    socket.send(apexnet::encode(message), source);
+                    const auto payload = apexnet::encode(message);
+                    if (kind == Kind::offer)
+                        socket.send(payload, source);
+                    else if (identity && identity->crypto)
+                        socket.send(identity->crypto->seal(payload), source);
+                    else if (authenticated)
+                        socket.send(apexnet::protect_handshake_status(*authenticated->credential,
+                            authenticated->ticket.context, message), source);
+                    else if (peer != peers.end() && peer->crypto)
+                        socket.send(peer->crypto->seal(payload), source);
                 };
                 const bool matches = peer != peers.end() && peer->nonce == control->nonce &&
                     peer->transport_session == control->session;
                 switch (control->kind) {
                 case Kind::discover:
-                    if (control->session == 0)
+                    if (!encrypted && control->session == 0)
                         reply(Kind::offer);
                     break;
                 case Kind::hello:
-                    if (control->session != 0)
+                    if (!authenticated)
                         break;
                     if (!apexnet::compatible(*control)) {
                         reply(Kind::incompatible);
                     } else if (peer != peers.end() && peer->nonce == control->nonce) {
-                        reply(Kind::welcome, peer->transport_session, &*peer);
+                        if (peer->auth_context == authenticated->ticket.context)
+                            reply(Kind::welcome, peer->transport_session, &*peer);
+                    } else if (used_tickets.count(authenticated->ticket.context) || used_tickets.size() >= 4096) {
+                        ++rejected;
                     } else {
+                        const auto secure = [&](Peer& connection) {
+                            connection.account = authenticated->ticket.user;
+                            connection.auth_context = authenticated->ticket.context;
+                            connection.crypto = apexnet::session_crypto(*authenticated->credential,
+                                connection.auth_context, true);
+                            used_tickets.emplace(connection.auth_context, bucket);
+                        };
                         auto saved = std::find_if(peers.begin(), peers.end(), [&](const Peer& candidate) {
-                            return control->recovery_key != 0 && candidate.recovery_key == control->recovery_key;
+                            return control->recovery_key != 0 && candidate.recovery_key == control->recovery_key &&
+                                   candidate.account == authenticated->ticket.user;
                         });
                         if (saved != peers.end() && (peer == peers.end() || peer == saved)) {
                             const auto id = allocate_session();
@@ -580,9 +798,18 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                             saved->recovery_until.reset();
                             saved->link = apexnet::Link{};
                             saved->publisher = apexnet::WorldPublisher{};
+                            secure(*saved);
                             reply(Kind::welcome, id, &*saved);
                         } else if (peer == peers.end()) {
-                            if (peers.size() >= capacity) {
+                            unsigned pending = 0, from_ip = 0;
+                            for (const auto& connection : peers) {
+                                if (!connection.session_confirmed && !connection.recovery_until) {
+                                    ++pending;
+                                    if (ip_identity(connection.address) == source_ip)
+                                        ++from_ip;
+                                }
+                            }
+                            if (peers.size() >= capacity || pending >= 32 || from_ip >= 8) {
                                 reply(Kind::full);
                                 break;
                             }
@@ -594,6 +821,7 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                             peers.push_back({source, apexnet::spawn(id), control->nonce, now});
                             auto& joined = peers.back();
                             joined.transport_session = id;
+                            secure(joined);
                             do {
                                 joined.recovery_key = new_nonce();
                             } while (std::any_of(peers.begin(), std::prev(peers.end()), [&](const Peer& other) {
@@ -624,9 +852,9 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                     }
                     break;
                 case Kind::disconnect:
-                    if (control->session != 0 && (matches || peer == peers.end()))
-                        reply(Kind::disconnected, control->session);
                     if (matches) {
+                        for (int copy = 0; copy < 3; ++copy)
+                            reply(Kind::disconnected, control->session);
                         markers.disconnect(peer->player.id);
                         lobby.leave(peer->player.id);
                         peers.erase(peer);
@@ -637,12 +865,22 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                 }
                 continue;
             }
+            if (!bytes) {
+                ++rejected;
+                continue;
+            }
             auto packet = apexnet::decode_datagram(*bytes);
             if (!packet || peer == peers.end() || !peer->session_confirmed ||
-                packet->session != peer->transport_session)
+                packet->session != peer->transport_session) {
+                ++rejected;
                 continue;
+            }
             for (auto& message : peer->link.receive(std::move(*packet))) {
                 if (message.channel == rpc_channel) {
+                    if (!peer->action_budget.allow(seconds, 20, 12)) {
+                        ++limited;
+                        continue;
+                    }
                     if (const auto request = apexnet::decode_rpc(message.payload)) {
                         auto result = apexnet::Rpc{request->method, request->request, request->entity, {0}};
                         if (request->method == lobby_rpc) {
@@ -661,26 +899,45 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                             result = rpcs.invoke(peer->player.id, *request);
                         }
                         peer->link.queue(rpc_channel, apexnet::encode_rpc(result));
+                    } else {
+                        ++rejected;
                     }
                     continue;
                 }
                 if (!lobby.playing(peer->player.id) && message.channel != receipt_channel &&
-                    message.channel != test_channel)
+                    message.channel != test_channel) {
+                    ++invalid_input;
                     continue;
+                }
                 if (message.channel == state_channel) {
-                    if (const auto inputs = apexnet::decode_inputs(message.payload))
-                        for (const auto& input : *inputs)
-                            peer->movement.submit(input, tick_rate);
+                    if (const auto inputs = apexnet::decode_inputs(message.payload)) {
+                        for (const auto& input : *inputs) {
+                            if (apexnet::validate_input({peer->player.id, input, tick, tick_rate, true}, anti_cheat))
+                                peer->movement.submit(input, tick_rate);
+                            else
+                                ++invalid_input;
+                        }
+                    } else {
+                        ++rejected;
+                    }
                 } else if (message.channel == receipt_channel) {
                     if (message.payload == apexnet::Bytes{0})
                         peer->publisher.acknowledge(std::nullopt);
                     else if (message.payload.size() == 5 && message.payload.front() == 1)
                         peer->publisher.acknowledge(apexnet::read(message.payload, 1, 4));
-                } else if (message.channel == event_channel && now >= peer->next_event) {
+                    else
+                        ++rejected;
+                } else if (message.channel == event_channel) {
+                    if (now < peer->next_event) {
+                        ++limited;
+                        continue;
+                    }
                     const auto event = apexnet::decode_event(message.payload);
                     if (lobby.room(peer->player.id)->direct || !event || event->type != 1 ||
-                        event->payload != apexnet::Bytes{42})
+                        event->sender != 0 || event->payload != apexnet::Bytes{42}) {
+                        ++rejected;
                         continue;
+                    }
                     peer->next_event = now + 200ms;
                     const auto source = peer->movement.latest();
                     const apexnet::Entity origin{source.id, player_type, source.id, source.x, source.y, {}};
@@ -694,8 +951,11 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                     peer->link.queue(reset_channel, {1});
                 } else if (message.channel == test_channel && message.payload.size() == 2500) {
                     peer->link.queue(test_channel, std::move(message.payload));
-                } else if (message.channel == tag_channel && message.payload.size() == 4 &&
-                           now >= peer->next_tag) {
+                } else if (message.channel == tag_channel && message.payload.size() == 4) {
+                    if (now < peer->next_tag) {
+                        ++limited;
+                        continue;
+                    }
                     peer->next_tag = now + 200ms;
                     const auto view_tick = apexnet::read(message.payload, 0, 4);
                     std::uint32_t target = 0;
@@ -720,6 +980,8 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
                     apexnet::append(result, view_tick, 4);
                     apexnet::append(result, target, 4);
                     peer->link.queue(tag_channel, std::move(result));
+                } else {
+                    ++rejected;
                 }
             }
         }
@@ -762,19 +1024,20 @@ void run_server(const char* ip, std::uint16_t port, unsigned tick_rate, unsigned
         if (now >= next_roster) {
             for (auto& peer : peers)
                 if (peer.session_confirmed)
-                    peer.link.queue(receipt_channel, encode_status(lobby, peer, peers));
+                    peer.link.queue(receipt_channel, encode_status(lobby, peer, peers, server_secret));
             next_roster = now + 350ms;
         }
         for (auto& peer : peers)
             if (peer.session_confirmed)
                 peer.link.flush(now, peer.transport_session,
-                                [&](const auto& bytes) { socket.send(bytes, peer.address); });
+                                [&](const auto& bytes) { socket.send(peer.crypto->seal(bytes), peer.address); });
         std::this_thread::sleep_until(std::min(next_tick, now + 5ms));
     }
 }
 
 void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint8_t direction,
                 bool exercise_reliable, bool exercise_replication, std::string initial_command) {
+    const auto [account, credential] = local_credential();
     const auto server = endpoint(ip, port);
     const auto family = server.storage.ss_family;
     UdpSocket socket(family);
@@ -794,12 +1057,16 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
     auto next_print = start;
     const auto deadline = start + std::chrono::seconds(duration);
     auto nonce = new_nonce();
+    std::optional<apexnet::SecureChannel> crypto;
+    apexnet::Bytes auth_context, auth_request;
+    auto auth_started = start;
     std::uint32_t session = 0;
     std::uint32_t player_id = 0;
     std::uint64_t recovery_key = 0;
     bool resumed = false;
     RoomStatus room_status;
-    std::uint32_t wave_sequence = 0;
+    std::uint64_t wave_sequence = 0;
+    std::map<std::uint32_t, apexnet::ReplayWindow> direct_replay;
     bool entering_command = false;
     std::string command;
     bool initial_sent = false;
@@ -854,11 +1121,13 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
         append_key(data, room_status.key);
         apexnet::append(data, player_id, 4);
         apexnet::append(data, session, 4);
-        apexnet::append(data, ++wave_sequence, 4);
+        if (wave_sequence == std::numeric_limits<std::uint64_t>::max())
+            return false;
+        const auto counter = ++wave_sequence;
         const auto event = apexnet::encode_event({1, player_id, {42}});
         data.insert(data.end(), event.begin(), event.end());
         for (const auto& route : room_status.routes)
-            socket.send(data, route.address);
+            socket.send(route.outgoing.seal(data, counter), route.address);
         event_received = true;
         std::cout << "Direct game event 1 from player " << player_id << '.' << std::endl;
         return true;
@@ -957,33 +1226,54 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             break;
         for (int i = 0; i < 256; ++i) {
             Endpoint source;
-            const auto bytes = socket.receive(source);
-            if (!bytes)
+            const auto wire = socket.receive(source);
+            if (!wire)
                 break;
-            if (connected && room_status.key != 0 && bytes->size() >= 33 &&
-                (*bytes)[0] == 'A' && (*bytes)[1] == 'P' && (*bytes)[2] == 1 &&
-                apexnet::read(*bytes, 3, 4) == room_status.room && read_key(*bytes, 7) == room_status.key) {
-                const auto sender = apexnet::read(*bytes, 15, 4);
-                const auto sender_session = apexnet::read(*bytes, 19, 4);
-                const auto sequence = apexnet::read(*bytes, 23, 4);
-                const auto event = apexnet::decode_event(apexnet::Bytes(bytes->begin() + 27, bytes->end()));
-                if (!event || event->sender != sender)
-                    continue;
-                for (auto& route : room_status.routes) {
-                    if (route.can_send && route.player == sender && route.session == sender_session &&
-                        same_endpoint(source, route.address) &&
-                        (!route.last_wave || apexnet::newer(sequence, *route.last_wave))) {
-                        route.last_wave = sequence;
-                        std::cout << "Direct game event " << event->type << " from player "
-                                  << sender << '.' << std::endl;
-                        break;
+            if (!same_endpoint(server, source)) {
+                if (connected && room_status.key && apexnet::AeadKey::envelope(*wire)) {
+                    const auto counter = apexnet::read64(*wire, 3);
+                    for (const auto& route : room_status.routes) {
+                        if (!route.can_send || !same_endpoint(source, route.address))
+                            continue;
+                        auto replay = direct_replay.find(route.session);
+                        if ((replay != direct_replay.end() && !replay->second.allows(counter)) ||
+                            (replay == direct_replay.end() && direct_replay.size() >= 4096))
+                            continue;
+                        const auto data = route.incoming.open(*wire);
+                        if (!data || data->size() < 29 || (*data)[0] != 'A' || (*data)[1] != 'P' ||
+                            (*data)[2] != 1 || apexnet::read(*data, 3, 4) != room_status.room ||
+                            read_key(*data, 7) != room_status.key ||
+                            apexnet::read(*data, 15, 4) != route.player ||
+                            apexnet::read(*data, 19, 4) != route.session)
+                            continue;
+                        const auto event = apexnet::decode_event(apexnet::Bytes(data->begin() + 23, data->end()));
+                        if (event && event->sender == route.player) {
+                            direct_replay[route.session].record(counter);
+                            std::cout << "Direct game event " << event->type << " from player "
+                                      << route.player << '.' << std::endl;
+                            break;
+                        }
                     }
                 }
                 continue;
             }
-            if (!same_endpoint(server, source))
+            if (session == 0 && auth_context.empty()) {
+                const auto context = apexnet::use_challenge(*wire, nonce, account);
+                if (context) {
+                    auth_context = *context;
+                    crypto = apexnet::session_crypto(credential, auth_context, false);
+                    apexnet::Control hello{Kind::hello, nonce};
+                    hello.recovery_key = recovery_key;
+                    auth_request = apexnet::protect_hello(credential, auth_context, hello);
+                    auth_started = next_control = now;
+                }
                 continue;
-            if (const auto control = apexnet::decode_control(*bytes)) {
+            }
+            const auto bytes = crypto ? crypto->open(*wire) : std::nullopt;
+            auto control = bytes ? apexnet::decode_control(*bytes) : std::nullopt;
+            if (!control && session == 0)
+                control = apexnet::open_handshake_status(credential, auth_context, *wire);
+            if (control) {
                 if (control->nonce != nonce)
                     continue;
                 if (control->kind == Kind::incompatible && session == 0)
@@ -1021,6 +1311,8 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                 }
                 continue;
             }
+            if (!bytes)
+                continue;
             auto packet = apexnet::decode_datagram(*bytes);
             if (!packet || !connected || packet->session != session)
                 continue;
@@ -1060,11 +1352,6 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     auto status = decode_status(message.payload, family);
                     if (!status)
                         continue;
-                    for (auto& incoming : status->routes)
-                        for (const auto& existing : room_status.routes)
-                            if (incoming.player == existing.player && incoming.session == existing.session &&
-                                same_endpoint(incoming.address, existing.address))
-                                incoming.last_wave = existing.last_wave;
                     if (status->room != room_status.room || status->host != room_status.host ||
                         status->spectator != room_status.spectator || status->blue != room_status.blue) {
                         if (status->room == 0) {
@@ -1120,6 +1407,10 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             std::cout << "Connection timed out. Attempting session recovery." << std::endl;
             session = 0;
             nonce = new_nonce();
+            crypto.reset();
+            auth_context.clear();
+            auth_request.clear();
+            direct_replay.clear();
             probe = 0;
             last_pong.reset();
             connected = false;
@@ -1142,15 +1433,22 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             view_time = 0;
             next_control = now;
         }
+        if (session == 0 && !auth_request.empty() && now - auth_started >= 4s) {
+            nonce = new_nonce();
+            crypto.reset();
+            auth_context.clear();
+            auth_request.clear();
+            next_control = now;
+        }
         if (now >= next_control) {
-            apexnet::Control control{session == 0 ? Kind::hello : Kind::ping, nonce, session};
-            if (session != 0) {
+            if (session == 0) {
+                socket.send(auth_request.empty() ? apexnet::make_query(nonce, account) : auth_request, server);
+            } else {
+                apexnet::Control control{Kind::ping, nonce, session};
                 control.probe = ++probe;
                 probe_sent = milliseconds(now, start);
-            } else {
-                control.recovery_key = recovery_key;
+                socket.send(crypto->seal(apexnet::encode(control)), server);
             }
-            socket.send(apexnet::encode(control), server);
             next_control = now + (session == 0 ? handshake_interval : heartbeat_interval);
         }
         if (connected) {
@@ -1211,7 +1509,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
                     }
                 }
             }
-            link.flush(now, session, [&](const auto& bytes) { socket.send(bytes, server); });
+            link.flush(now, session, [&](const auto& bytes) { socket.send(crypto->seal(bytes), server); });
         }
         std::this_thread::sleep_until(now + 5ms);
     }
@@ -1219,15 +1517,17 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
         const auto request = apexnet::encode(apexnet::Control{Kind::disconnect, nonce, session});
         bool confirmed = false;
         for (int attempt = 0; attempt < 3 && !confirmed; ++attempt) {
-            socket.send(request, server);
+            socket.send(crypto->seal(request), server);
             const auto until = Clock::now() + 100ms;
             while (!confirmed && Clock::now() < until) {
                 Endpoint source;
-                if (const auto bytes = socket.receive(source)) {
-                    const auto response = apexnet::decode_control(*bytes);
-                    confirmed = same_endpoint(server, source) && response &&
-                        response->kind == Kind::disconnected && response->nonce == nonce &&
-                        response->session == session;
+                if (const auto wire = socket.receive(source)) {
+                    if (same_endpoint(server, source)) {
+                        const auto bytes = crypto->open(*wire);
+                        const auto response = bytes ? apexnet::decode_control(*bytes) : std::nullopt;
+                        confirmed = response && response->kind == Kind::disconnected &&
+                                    response->nonce == nonce && response->session == session;
+                    }
                 } else {
                     std::this_thread::sleep_for(5ms);
                 }
@@ -1237,7 +1537,7 @@ void run_client(const char* ip, std::uint16_t port, unsigned duration, std::uint
             std::cout << "Disconnected." << std::endl;
     }
     if (!quitting && !saw_snapshot)
-        throw std::runtime_error("No snapshot received before the client ended");
+        throw std::runtime_error("No authenticated game snapshot received before the client ended");
     if (exercise_reliable && !(reset_confirmed && echo_confirmed && tag_confirmed))
         throw std::runtime_error("Demo did not receive all three confirmations");
     if (exercise_replication && !(marker_ready && event_received && marker_removed))

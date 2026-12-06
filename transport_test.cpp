@@ -2,6 +2,7 @@
 #include "simulation.hpp"
 #include "replication.hpp"
 #include "lobby.hpp"
+#include "authentication.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -297,6 +298,61 @@ void check_lobby() {
     check(lobby.rooms().count(match) == 0, "empty room was retained");
 }
 
+void check_packet_security() {
+    Secret account{}, server{}, wrong{};
+    account.fill(17);
+    server.fill(29);
+    wrong.fill(31);
+    const Credentials keys{{"alice", account}};
+    const auto query = make_query(123, "alice");
+    const auto response = challenge(server, query, "endpoint A", 20);
+    check(response && response->size() <= query.size(), "unsuitable challenge size");
+    const auto context = use_challenge(*response, 123, "alice").value();
+    Control hello{ControlKind::hello, 123};
+    hello.recovery_key = 456;
+    const auto proof = protect_hello(account, context, hello);
+    const auto admitted = authenticate(server, keys, proof, "endpoint A", 21);
+    check(admitted && admitted->ticket.user == "alice" && admitted->hello.recovery_key == 456,
+          "valid credentials were not admitted");
+    check(!authenticate(server, keys, proof, "endpoint B", 20) &&
+          !authenticate(server, keys, proof, "endpoint A", 22) &&
+          !authenticate(server, keys, protect_hello(wrong, context, hello), "endpoint A", 20),
+          "wrong key, endpoint or expired challenge was admitted");
+
+    auto client = session_crypto(account, context, false);
+    auto host = session_crypto(account, context, true);
+    const Bytes payload{23, 45, 67};
+    const auto first = client.seal(payload);
+    auto forged = first;
+    forged.back() ^= 1;
+    check(!host.open(forged) && !client.open(first), "forged or reflected packet passed integrity checks");
+    check(host.open(first) == payload && !host.open(first), "valid packet or replay handling failed");
+    const auto delayed = client.seal({1});
+    const auto latest = client.seal({2});
+    check(host.open(latest) == Bytes{2} && host.open(delayed) == Bytes{1} &&
+          !host.open(delayed), "replay protection rejected legitimate reordering");
+    auto forged_counter = client.seal(payload);
+    forged_counter[3] ^= 0x80;
+    check(!host.open(forged_counter) && host.open(client.seal(payload)) == payload,
+          "unauthenticated counter advanced replay window");
+    check(client.open(host.seal(payload)) == payload, "server-to-client encryption failed");
+    const auto packed = protect_handshake_status(account, context, {ControlKind::full, 123});
+    check(open_handshake_status(account, context, packed)->kind == ControlKind::full &&
+          !open_handshake_status(wrong, context, packed), "handshake status was not authenticated");
+
+    PacketBudget budget;
+    check(budget.allow(1, 2, 2) && budget.allow(1, 2, 2) &&
+          !budget.allow(1, 2, 2) && budget.allow(1.5, 2, 2), "packet budget failed");
+    check(validate_input({1, {101, 2}, 100, 20, true}) &&
+          !validate_input({1, {101, 3}, 100, 20, true}) &&
+          !validate_input({1, {109, 2}, 100, 20, true}) &&
+          !validate_input({1, {94, 2}, 100, 20, true}) &&
+          !validate_input({1, {101, 2}, 100, 20, false}) &&
+          !validate_input({1, {101, 2}, 100, 20, true},
+                          [](const InputValidation&) { return false; }),
+          "invalid input or anti-cheat hook result was accepted");
+}
+
 int main() {
     try {
         check_modes_and_retries();
@@ -308,6 +364,7 @@ int main() {
         check_replication();
         check_game_messages();
         check_lobby();
+        check_packet_security();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

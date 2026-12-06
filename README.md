@@ -1,8 +1,8 @@
 # ApexNet
 
-ApexNet v5 is a C++17 UDP transport and authoritative 2D movement demo for
+ApexNet v6 is a C++17 UDP transport and authoritative 2D movement demo for
 Windows. It supports IPv4, IPv6, and dual-stack servers. The transport uses
-wire version 5. Upgrade both endpoints for rooms and session recovery.
+wire version 6. Upgrade both endpoints for authenticated connections.
 
 ## Build and run
 
@@ -12,10 +12,11 @@ With MinGW GCC and CMake on Windows, run the following in PowerShell.
 cmake -S . -B build -G "MinGW Makefiles"
 cmake --build build
 ctest --test-dir build --output-on-failure
+$env:APEXNET_KEY = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 .\build\apexnet.exe dedicated 45000 127.0.0.1 20 32
 ```
 
-In a second window, run the client.
+In a second window, set `APEXNET_KEY` to the same value and run the client.
 
 ```powershell
 .\build\apexnet.exe client 127.0.0.1 45000
@@ -40,9 +41,35 @@ spawning, a score update, a live event, and destruction.
 The server defaults to 127.0.0.1, port 45000, 20 Hz, and 32 players. The fourth
 argument after `dedicated` sets capacity from 1 to 255, and the third sets the tick
 rate from 1 to 120 Hz. Bind to `::1` for IPv6 loopback or `::` for a dual-stack
-listener on all interfaces. Clients take a numeric IP address. Run the demo on
-loopback or on a trusted LAN because the session ID supplies routing context
-and the protocol has no authentication or encryption.
+listener on all interfaces. Clients take a numeric IP address.
+
+## Authentication and server policy
+
+- A client uses a username from `APEXNET_USER` (default `player`) and a
+  32-byte key from `APEXNET_KEY`, encoded as 64 hex characters. A dedicated
+  server can set `APEXNET_CREDENTIALS` to a file containing one
+  `username:hexkey` entry per line. Without a credential file the server
+  uses the environment username and key. Use distinct randomly generated
+  keys for separate accounts and protect the file as a secret.
+- Set `APEXNET_BAN_FILE` to a file with one numeric IPv4 or IPv6 address
+  per line. The server loads it at startup and drops packets from listed
+  addresses, including discovery. IPv4-mapped IPv6 addresses match the IPv4
+  entry. Blank lines and `#` comments are accepted.
+- A stateless, short-lived HMAC-SHA-256 cookie is tied to the source IP and UDP
+  port. A client must return the cookie and prove credential possession
+  before the server reserves a slot. The server also suppresses reuse of
+  accepted handshake tickets and applies bounded global and per-IP packet
+  budgets, with tighter limits for discovery and new handshakes.
+- Each session uses separate client and server AES-256-GCM keys derived from
+  the account key and challenge transcript via HMAC-SHA-256. A 64-packet replay
+  window admits authenticated reordering and rejects duplicates. Reconnection
+  establishes fresh keys. Direct peer routes receive distinct directional
+  AES-GCM keys through the encrypted server connection. Public discovery
+  remains an unauthenticated LAN announcement.
+- The server drops malformed datagrams and validates movement masks, tick
+  windows, spectator permissions, RPC authority, and action rates. The
+  `apexnet::AntiCheatHook` in `simulation.hpp` can reject an input before
+  simulation or rollback. The server logs aggregate rejection counts.
 
 ## Multiplayer lobby
 
@@ -102,8 +129,10 @@ Broadcast discovery depends on local firewall and network broadcast rules.
 
 ## Connection lifecycle
 
-1. The client sends a hello with a fresh 64-bit attempt nonce and its supported
-   transport version range. It retries every 300 ms while waiting.
+1. The client sends an account-name query with a fresh 64-bit attempt nonce.
+   It receives an endpoint-bound cookie and uses its account key to encrypt
+   a hello containing its supported transport version range. The client
+   retries every 300 ms while waiting.
 2. The server checks for a shared version and reserves a player slot. It
    replies with a welcome, player ID, recovery key, and nonzero 32-bit
    transport session ID. Retrying the same hello returns the same ID. IDs
@@ -122,8 +151,8 @@ Broadcast discovery depends on local firewall and network broadcast rules.
    server releases the slot and destroys that player's remaining entities.
    Recovery state is in memory and lasts while the dedicated server runs.
 
-Both endpoints implement transport version 5. The hello carries a version
-range, and the server explicitly rejects ranges that exclude v5.
+Both endpoints implement transport version 6. An authenticated hello that
+excludes v6 receives an authenticated incompatibility response.
 
 ## Prediction, rollback, and presentation
 
@@ -175,8 +204,9 @@ sends reliable application replies to confirm a reset or echo. If any packet
 remains unacknowledged for five seconds, the link fails. A timeout leaves the
 remote application outcome unconfirmed.
 
-Messages are split into up to 16 fragments of 1,174 payload bytes each, for
-a maximum message size of 18,784 bytes. A datagram is at most 1,200 bytes.
+Messages are split into up to 16 fragments of 1,147 payload bytes each, for
+a maximum message size of 18,352 bytes. An encrypted datagram is at most
+1,200 bytes.
 The receiver validates fragment metadata and releases only complete messages.
 Reassembly state is bounded per channel and discarded with the link.
 
@@ -202,14 +232,21 @@ is smaller than a full snapshot. A missing baseline triggers a full-state
 request, and the server also sends a full snapshot at least every two seconds.
 Live game events are delivered to connected recipients with no historical replay.
 
-## v5 datagram format
+## v6 datagram format
+
+Encrypted packets use ASCII `AS`, one byte of security framing version
+(`1`), and an eight-byte big-endian counter. The 11-byte header is
+authenticated as associated data. The ciphertext follows, then a 16-byte
+GCM tag. The GCM nonce is four zero bytes followed by the counter. Counters
+are scoped to a key and direction. Transport retransmissions are wrapped
+with fresh encryption counters.
 
 All multi-byte integers are unsigned and big-endian.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 2 | ASCII magic `AN` |
-| 2 | 1 | Envelope version, `5` |
+| 2 | 1 | Inner transport version, `6` |
 | 3 | 1 | Channel ID, 0–7 |
 | 4 | 4 | Session ID |
 | 8 | 1 | Flags, bit 0 for data and bit 1 for ACK fields |
@@ -218,7 +255,7 @@ All multi-byte integers are unsigned and big-endian.
 | 17 | 4 | Previous ACKs, bit 0 for ACK minus 1 through bit 31 for ACK minus 32 |
 | 21 | 4 | Message sequence |
 | 25 | 1 | Fragment count minus one in the high nibble, fragment index in the low nibble |
-| 26 | 0–1,174 | Fragment payload |
+| 26 | 0–1,147 | Fragment payload |
 
 An ACK-only datagram has no payload and consumes no packet sequence.
 Client movement on channel 0 starts with ASCII `AN`, application payload
@@ -253,12 +290,14 @@ direction, channel 3 carries lobby status starting with ASCII `L`, a 32-bit room
 ID, 32-bit host ID, 64-bit direct-room key, and a flags byte (bit 0 spectator,
 bit 1 blue team). A direct-room status appends routing entries with a 32-bit
 player ID, 32-bit transport session, 16-bit UDP port, permission byte, and a
-one-byte-length-prefixed numeric address.
+one-byte-length-prefixed numeric address. Two 32-byte directional peer keys
+follow each address. The full roster is sent inside the encrypted server link.
 
 A direct peer datagram starts with ASCII `AP` and version byte `1`, then the
-32-bit room ID, 64-bit direct-room key, 32-bit sender player ID, 32-bit sender
-transport session, 32-bit event sequence, and the normal game-event payload.
-Clients match the sender session and observed endpoint against lobby status.
+32-bit room ID, 64-bit direct-room marker, 32-bit sender player ID, 32-bit sender
+transport session, and the normal game-event payload. The packet is wrapped
+in the encrypted format above. Clients check the sender session and observed
+endpoint against lobby status and apply a replay window to the outer counter.
 
 The reset payload is byte `1`, and the unordered echo carries its bytes
 unchanged. Ordered channel 4 accepts a 32-bit historical view tick and
@@ -278,6 +317,15 @@ timestamp in milliseconds.
 Welcome and recovery hello frames append a 32-bit stable player ID and 64-bit
 recovery key. A fresh hello omits this extension. A recovering hello uses a
 zero player ID and presents the key from its welcome.
+
+Authentication starts with an `AQ` query carrying framing version `1`, the
+attempt nonce, a length-prefixed username, and 20 padding bytes. The `AK`
+reply carries version `1`, the nonce, a 32-bit five-second time bucket, and a
+16-byte cookie. An `AB` proof replaces the original padding with the bucket
+and cookie and appends the encrypted hello. The server accepts the current
+or preceding bucket. Handshake status responses use an `AF` prefix and a
+separate derived key. Welcome and later control messages use the session's
+encryption keys. Discovery requests and replies retain the clear `AC` frame.
 
 | Type | Meaning |
 | --- | --- |
