@@ -1,6 +1,7 @@
 #include "transport.hpp"
 #include "simulation.hpp"
 #include "replication.hpp"
+#include "lobby.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -134,6 +135,13 @@ void check_control_frames() {
     const auto decoded_snapshot = decode_snapshot(encode(snapshot));
     check(decoded_snapshot && decoded_snapshot->players.size() == max_players,
           "maximum-capacity snapshot failed to round trip");
+
+    Control welcome{ControlKind::welcome, 77, 101};
+    welcome.player_id = 42;
+    welcome.recovery_key = 0x9876543210fedcbaULL;
+    const auto restored = decode_control(encode(welcome));
+    check(restored && restored->session == 101 && restored->player_id == 42 &&
+          restored->recovery_key == welcome.recovery_key, "recovery credentials failed to round trip");
 }
 
 void check_prediction_and_rollback() {
@@ -264,6 +272,31 @@ void check_game_messages() {
           "event codec lost application data");
 }
 
+void check_lobby() {
+    Lobby lobby(16);
+    const auto private_room = lobby.create(10, "Private", 987, false).value();
+    check(!lobby.join(11, private_room, 0, false) &&
+          lobby.join(11, private_room, 987, true) && !lobby.playing(11),
+          "private room or spectator admission failed");
+    check(lobby.join(12, private_room, 987, false) && lobby.member(12)->team == Team::blue,
+          "automatic team placement failed");
+    check(!lobby.set_team(12, 10, Team::red) && !lobby.set_team(10, 11, Team::blue) &&
+          lobby.set_team(10, 12, Team::red), "team authority did not follow host and role");
+    lobby.set_online(10, false);
+    check(lobby.room(12)->host == 12 && !lobby.playing(10), "host migration failed");
+    lobby.set_online(10, true);
+    check(lobby.room(10)->host == 12 && lobby.playing(10) && lobby.member(10)->team == Team::red,
+          "recovery did not preserve room state or incorrectly replaced host");
+    const auto match = lobby.match(20, true, 12).value();
+    check(lobby.match(21, true, 13) == match && lobby.room(21)->direct &&
+          !lobby.together(21, 10) && lobby.match(22, false) != match,
+          "matchmaking did not separate private rooms or connection modes");
+    lobby.leave(20);
+    check(lobby.room(21)->host == 21, "graceful leave did not migrate host");
+    lobby.leave(21);
+    check(lobby.rooms().count(match) == 0, "empty room was retained");
+}
+
 int main() {
     try {
         check_modes_and_retries();
@@ -274,6 +307,7 @@ int main() {
         check_synchronization_and_rendering();
         check_replication();
         check_game_messages();
+        check_lobby();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

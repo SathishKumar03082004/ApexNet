@@ -1,8 +1,8 @@
 # ApexNet
 
-ApexNet v4 is a C++17 UDP transport and authoritative 2D movement demo for
+ApexNet v5 is a C++17 UDP transport and authoritative 2D movement demo for
 Windows. It supports IPv4, IPv6, and dual-stack servers. The transport uses
-wire version 4. Upgrade both endpoints for entity replication.
+wire version 5. Upgrade both endpoints for rooms and session recovery.
 
 ## Build and run
 
@@ -12,7 +12,7 @@ With MinGW GCC and CMake on Windows, run the following in PowerShell.
 cmake -S . -B build -G "MinGW Makefiles"
 cmake --build build
 ctest --test-dir build --output-on-failure
-.\build\apexnet.exe server 45000 127.0.0.1 20 32
+.\build\apexnet.exe dedicated 45000 127.0.0.1 20 32
 ```
 
 In a second window, run the client.
@@ -38,11 +38,51 @@ also run `apexnet client 127.0.0.1 45000 5 0 replicate` to exercise marker
 spawning, a score update, a live event, and destruction.
 
 The server defaults to 127.0.0.1, port 45000, 20 Hz, and 32 players. The fourth
-argument after `server` sets capacity from 1 to 255, and the third sets the tick
+argument after `dedicated` sets capacity from 1 to 255, and the third sets the tick
 rate from 1 to 120 Hz. Bind to `::1` for IPv6 loopback or `::` for a dual-stack
 listener on all interfaces. Clients take a numeric IP address. Run the demo on
 loopback or on a trusted LAN because the session ID supplies routing context
 and the protocol has no authentication or encryption.
+
+## Multiplayer lobby
+
+The headless `dedicated` command runs the lobby and the authoritative simulation
+without a local player. `server` is an alias. Clients start in public room 1,
+the default lobby. In the interactive client, press **:** to enter a command,
+then press Enter. A scripted client can take one quoted command as its last
+argument, for example `apexnet client 127.0.0.1 45000 5 0 none "match"`.
+
+| Command | Behavior |
+| --- | --- |
+| `rooms [PAGE]` | List public room IDs, occupancy, and peer mode |
+| `create public NAME [p2p]` | Create and enter a public room |
+| `create private NAME [p2p]` | Create and enter an unlisted room and receive its invite code |
+| `join ID [INVITE]` | Enter a room as a player |
+| `spectate ID [INVITE]` | Enter a room as a read-only spectator with a room-wide view |
+| `match [p2p]` | Join an open public room of the requested mode or create one |
+| `members [PAGE]` | List player IDs, teams, spectators, and the current host |
+| `team red\|blue [PLAYER]` | Change your team. A room host can also assign another player. |
+| `leave` | Leave the current room and stay connected to the lobby |
+
+Room names are up to 16 letters, numbers, underscores, or hyphens. A new
+dedicated room has 16 slots and a peer-to-peer room has eight. Players and
+spectators share those slots and the server's overall capacity. Matchmaking
+prefers the fullest available public room of the requested mode. Room
+membership scopes state, tags, ownership transfers, and event delivery.
+
+The longest-standing connected player becomes host when the previous host
+leaves, spectates, or times out. Spectators cannot become host. The host role
+controls room administration. The dedicated process continues to own
+gameplay state during migration.
+
+### Optional direct peer networking
+
+Rooms created or matched with `p2p` exchange the connected peers' observed UDP
+endpoints through the dedicated server. A wave in these rooms goes directly
+to the other reachable clients as an unreliable sequenced event. The server
+still handles admission, matchmaking, entities, and authoritative movement.
+Use mutually reachable addresses, such as clients on the same LAN. This mode
+requires direct UDP reachability and supplies no NAT traversal or relay.
 
 ## LAN discovery
 
@@ -65,21 +105,25 @@ Broadcast discovery depends on local firewall and network broadcast rules.
 1. The client sends a hello with a fresh 64-bit attempt nonce and its supported
    transport version range. It retries every 300 ms while waiting.
 2. The server checks for a shared version and reserves a player slot. It
-   replies with a welcome and a nonzero 32-bit session ID. Retrying the same
-   hello returns the same ID. IDs are unique within a running server process.
+   replies with a welcome, player ID, recovery key, and nonzero 32-bit
+   transport session ID. Retrying the same hello returns the same ID. IDs
+   are unique within a running server process.
 3. The first ping and matching pong confirm the session. Game datagrams carry
    the assigned session ID and are accepted only from the associated endpoint.
-4. Heartbeats run every second. The server expires pending or active sessions
-   after five seconds without a new heartbeat. The client starts a fresh
-   handshake after a heartbeat or reliable delivery timeout. Reconnection
-   creates a fresh player and transport state, so pending actions from the
-   previous session can remain unconfirmed.
+4. Heartbeats run every second. After five seconds without a heartbeat, the
+   server marks the player offline and holds their room slot, team, position,
+   and owned entities for another 20 seconds. The client retries the handshake
+   with its recovery key after a heartbeat or reliable delivery timeout.
+   Recovery keeps the player ID and uses a fresh transport session. Pending
+   actions from the previous transport can remain unconfirmed.
 5. Pressing Q or reaching the scripted client's duration sends a disconnect.
    The server releases the slot immediately on receipt and replies. The
-   client retries if the reply is lost. Heartbeat expiry covers abrupt exits.
+   client retries if the reply is lost. After the recovery window ends, the
+   server releases the slot and destroys that player's remaining entities.
+   Recovery state is in memory and lasts while the dedicated server runs.
 
-Both endpoints implement transport version 4. The hello carries a version
-range, and the server explicitly rejects ranges that exclude v4.
+Both endpoints implement transport version 5. The hello carries a version
+range, and the server explicitly rejects ranges that exclude v5.
 
 ## Prediction, rollback, and presentation
 
@@ -158,14 +202,14 @@ is smaller than a full snapshot. A missing baseline triggers a full-state
 request, and the server also sends a full snapshot at least every two seconds.
 Live game events are delivered to connected recipients with no historical replay.
 
-## v4 datagram format
+## v5 datagram format
 
 All multi-byte integers are unsigned and big-endian.
 
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 2 | ASCII magic `AN` |
-| 2 | 1 | Envelope version, `4` |
+| 2 | 1 | Envelope version, `5` |
 | 3 | 1 | Channel ID, 0–7 |
 | 4 | 4 | Session ID |
 | 8 | 1 | Flags, bit 0 for data and bit 1 for ACK fields |
@@ -204,13 +248,25 @@ success status. Channel 5 carries custom events with a 16-bit type, 32-bit
 sender ID, and up to 512 application bytes. The demo validates and relays wave
 events with the sender ID assigned by the server.
 
+RPC method 100 carries lobby commands and text replies. In the server-to-client
+direction, channel 3 carries lobby status starting with ASCII `L`, a 32-bit room
+ID, 32-bit host ID, 64-bit direct-room key, and a flags byte (bit 0 spectator,
+bit 1 blue team). A direct-room status appends routing entries with a 32-bit
+player ID, 32-bit transport session, 16-bit UDP port, permission byte, and a
+one-byte-length-prefixed numeric address.
+
+A direct peer datagram starts with ASCII `AP` and version byte `1`, then the
+32-bit room ID, 64-bit direct-room key, 32-bit sender player ID, 32-bit sender
+transport session, 32-bit event sequence, and the normal game-event payload.
+Clients match the sender session and observed endpoint against lobby status.
+
 The reset payload is byte `1`, and the unordered echo carries its bytes
 unchanged. Ordered channel 4 accepts a 32-bit historical view tick and
 returns the same tick plus a 32-bit matching player ID. An ID of zero is a miss.
 
 ### Connection control datagrams
 
-The fixed 28-byte control frame starts with ASCII `AC`, control version `1`,
+The 28-byte base control frame starts with ASCII `AC`, control version `1`,
 and a type byte. It then carries the attempt or discovery nonce (8 bytes),
 session ID (4), minimum and maximum transport versions (1 each), active
 players, capacity, and tick rate (2 each), and heartbeat probe number (4).
@@ -218,6 +274,10 @@ Integers are big-endian. Discovery offers fill the player, capacity, and tick
 fields. Welcome includes the simulation tick rate. Pong echoes the ping probe
 number and repurposes the three 16-bit metadata fields as one 48-bit server
 timestamp in milliseconds.
+
+Welcome and recovery hello frames append a 32-bit stable player ID and 64-bit
+recovery key. A fresh hello omits this extension. A recovering hello uses a
+zero player ID and presents the key from its welcome.
 
 | Type | Meaning |
 | --- | --- |

@@ -5,7 +5,7 @@
 namespace apexnet {
 
 inline constexpr std::uint8_t control_version = 1;
-inline constexpr std::uint8_t transport_version = 4;
+inline constexpr std::uint8_t transport_version = 5;
 
 enum class ControlKind : std::uint8_t {
     hello = 1, welcome, ping, pong, disconnect, disconnected, incompatible, full,
@@ -22,6 +22,8 @@ struct Control {
     std::uint16_t capacity = 0;
     std::uint16_t tick_rate = 0;
     std::uint32_t probe = 0;
+    std::uint32_t player_id = 0;
+    std::uint64_t recovery_key = 0;
 };
 
 inline bool compatible(const Control& control) {
@@ -51,11 +53,18 @@ inline Bytes encode(const Control& control) {
     append(bytes, control.capacity, 2);
     append(bytes, control.tick_rate, 2);
     append(bytes, control.probe, 4);
+    if (control.kind == ControlKind::hello || control.kind == ControlKind::welcome) {
+        if (control.player_id != 0 || control.recovery_key != 0) {
+            append(bytes, control.player_id, 4);
+            append(bytes, static_cast<std::uint32_t>(control.recovery_key >> 32), 4);
+            append(bytes, static_cast<std::uint32_t>(control.recovery_key), 4);
+        }
+    }
     return bytes;
 }
 
 inline std::optional<Control> decode_control(const Bytes& bytes) {
-    if (bytes.size() != 28 || bytes[0] != 'A' || bytes[1] != 'C' ||
+    if ((bytes.size() != 28 && bytes.size() != 40) || bytes[0] != 'A' || bytes[1] != 'C' ||
         bytes[2] != control_version || bytes[3] < 1 ||
         bytes[3] > static_cast<std::uint8_t>(ControlKind::offer) ||
         bytes[16] == 0 || bytes[16] > bytes[17])
@@ -64,10 +73,18 @@ inline std::optional<Control> decode_control(const Bytes& bytes) {
                        read(bytes, 8, 4);
     if (nonce == 0)
         return std::nullopt;
-    return Control{static_cast<ControlKind>(bytes[3]), nonce, read(bytes, 12, 4),
+    const auto kind = static_cast<ControlKind>(bytes[3]);
+    if (bytes.size() == 40 && kind != ControlKind::hello && kind != ControlKind::welcome)
+        return std::nullopt;
+    Control control{kind, nonce, read(bytes, 12, 4),
                    bytes[16], bytes[17], static_cast<std::uint16_t>(read(bytes, 18, 2)),
                    static_cast<std::uint16_t>(read(bytes, 20, 2)),
                    static_cast<std::uint16_t>(read(bytes, 22, 2)), read(bytes, 24, 4)};
+    if (bytes.size() == 40) {
+        control.player_id = read(bytes, 28, 4);
+        control.recovery_key = (static_cast<std::uint64_t>(read(bytes, 32, 4)) << 32) | read(bytes, 36, 4);
+    }
+    return control;
 }
 
 } // namespace apexnet
